@@ -61,7 +61,9 @@ For each position, *reach* is the probability of getting there: your own moves c
 reply is *required* when its reach is at least 1/N (your target) and the position has
 enough games. A gap is a required reply you have no line for, or a position where it's
 your move and you have none. Completion is the frequency-weighted share of required
-replies that are covered, recursively.
+replies that are covered, recursively. A position reached by several move orders keeps
+its lines under one of them; they are judged at the reach of the most common move order
+into it.
 
 Results are cached per node. Editing a line only recomputes that line's subtree and its
 ancestors. Statistics are cached by position (FEN without move counters), so each position

@@ -761,3 +761,48 @@ fn branch_session_is_a_subdeck() {
     assert_eq!(practice.queue.counts.new, 0);
     assert_eq!(practice.queue.counts.review, 1);
 }
+
+#[test]
+fn a_branch_session_asks_the_moves_beyond_a_transposition() {
+    // 2. Nf3 transposes into the main line, where 4. e3 Bf5 is stored: outside the branch.
+    let tree = RepertoireTree::from_pgn(
+        "1. d4 d5 2. c4 (2. Nf3 Nf6 3. c4 c6 4. Nc3 (4. e3 Bf5) e6) c6 3. Nf3 Nf6 4. Nc3 e6 *",
+    );
+    let t = trainer(&tree, Side::Black);
+    let branch = tree.find("d4 d5 Nf3").unwrap();
+    let after_e3 = tree.find("d4 d5 c4 c6 Nf3 Nf6 e3").unwrap();
+    assert!(!tree.is_ancestor(branch, after_e3));
+    let below = t.card_epds(branch);
+    assert!(below.contains(&tree[after_e3].epd));
+    let none = HashMap::new();
+    let limits = RemainingLimits {
+        review: 200,
+        new: 20,
+        cap_new_to_review: false,
+    };
+    let mut session = StudySession::branch(
+        t,
+        PracticeMode::IndividualMoves,
+        NewMoveOrder::default(),
+        branch,
+        &none,
+        limits,
+        &timing(),
+        1200,
+        HashMap::new(),
+    );
+    assert_eq!(session.queue.counts.new as usize, below.len());
+    // Every move counted is asked, each on a line that goes through the branch.
+    let mut asked = HashSet::new();
+    while let Some(line) = session.next_line(&none) {
+        assert!(line.nodes.contains(&branch));
+        for (&i, role) in &line.roles {
+            if role.is_asked() {
+                let epd = tree[line.nodes[i]].epd.clone();
+                session.queue.remove(&epd);
+                asked.insert(epd);
+            }
+        }
+    }
+    assert_eq!(asked, below);
+}

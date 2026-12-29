@@ -4,6 +4,8 @@
 //! parent. An opponent reply is required when p·f ≥ 1/N and the position has ≥ minGames
 //! games. Gaps: an own-turn node with p ≥ 1/N and no saved move (and no transposition), or
 //! a missing required reply. Completion is the frequency-weighted mean over required replies.
+//! A position's lines are stored under one move order; below it, p is the largest p of the
+//! move orders into the position (not their sum: each move order is judged by itself).
 
 mod engine;
 

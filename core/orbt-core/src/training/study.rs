@@ -356,6 +356,37 @@ impl StudySession {
         None
     }
 
+    /// The moves to the branch, then on from it through transpositions to the first position
+    /// `target` where it is your move.
+    fn line_across(&self, target: &Epd) -> Option<Vec<NodeId>> {
+        let trainer = &self.trainer;
+        let tree = &trainer.tree;
+        let mut from: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut seen: HashSet<NodeId> = HashSet::from([self.root]);
+        let mut stack = vec![self.root];
+        let found = loop {
+            let id = stack.pop()?;
+            let node = tree.get(id)?;
+            if &node.epd == target && node.side_to_move() == trainer.color {
+                break id;
+            }
+            for next in trainer.next_after(id).into_iter().rev() {
+                if trainer.trainable.contains(&next) && seen.insert(next) {
+                    from.insert(next, id);
+                    stack.push(next);
+                }
+            }
+        };
+        let mut route = vec![found];
+        while let Some(&previous) = from.get(route.last()?) {
+            route.push(previous);
+        }
+        route.pop(); // the branch itself ends the path to it
+        let mut nodes = tree.path(self.root);
+        nodes.extend(route.into_iter().rev());
+        Some(nodes)
+    }
+
     pub(crate) fn line_to(&self, target: &Epd, cards: &HashMap<Epd, Card>) -> Option<StudyLine> {
         let trainer = &self.trainer;
         let tree = &trainer.tree;
@@ -378,9 +409,17 @@ impl StudySession {
             } else {
                 self.reach_of(a) > self.reach_of(b)
             }
-        })?;
-
-        let mut nodes = tree.path(start);
+        });
+        // A card of the branch may be stored outside it, beyond a move order that transposes
+        // out (`Trainer::card_epds` follows those): the line then leaves the branch there.
+        let (mut nodes, start) = match start {
+            Some(start) => (tree.path(start), start),
+            None => {
+                let nodes = self.line_across(target)?;
+                let start = *nodes.last()?;
+                (nodes, start)
+            }
+        };
         let mut visited: HashSet<NodeId> = nodes.iter().copied().collect();
         let new_line = is_new(target);
         let mut queued_below: HashMap<NodeId, usize> = HashMap::new();
