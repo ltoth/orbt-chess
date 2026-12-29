@@ -5,15 +5,16 @@ build step. It is hosted on Cloudflare Pages (free plan), uploaded from the comm
 
 ## Deploy
 
-    website/deploy.sh            # production: orbtchess.org
+    website/deploy.sh production # orbtchess.org; refuses while website/ has uncommitted changes
     website/deploy.sh preview    # preview URL only, production untouched
 
-The script runs `wrangler pages deploy public` (wrangler through `npx`, needs Node).
+The script runs `wrangler pages deploy public` (one exact wrangler version through `npx`, needs
+Node). Without an argument it deploys nothing.
 
 Once, before the first deploy:
 
-    npx wrangler@4 login
-    npx wrangler@4 pages project create orbtchess --production-branch=main
+    npx wrangler@4.177.0 login
+    npx wrangler@4.177.0 pages project create orbtchess --production-branch=main
 
 Then add the custom domain `orbtchess.org` in the Cloudflare dashboard (Workers & Pages ›
 orbtchess › Custom domains).

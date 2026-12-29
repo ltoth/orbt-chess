@@ -4,6 +4,8 @@
 # or a manual run builds and tests them without a release (the packages are the run's artifacts).
 # The sync keys come from repository secrets (ORBT_DROPBOX_APP_KEY, ORBT_DRIVE_DESKTOP_CLIENT_ID,
 # ORBT_DRIVE_DESKTOP_CLIENT_SECRET); without them the app offers no Dropbox or Google Drive.
+# Every action is pinned to a commit (the comment names its version), since a tag can be moved
+# to other code, and cargo builds with --locked, so only the crates in Cargo.lock.
 name: Release
 
 on:
@@ -29,7 +31,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: The tag is the version
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -55,10 +57,10 @@ jobs:
             fi
           done
           exit $missing
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-deny
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
       # fmt, clippy, the tests, the wasm32 check, cargo deny.
@@ -71,19 +73,19 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v5
-      - uses: Swatinem/rust-cache@v2
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
       - name: The core's library
         working-directory: core
         run: |
-          cargo build --release -p orbt-ffi
+          cargo build --locked --release -p orbt-ffi
           mkdir -p ../android/core/build/host
           cp target/release/libopening_core.so ../android/core/build/host/
       - name: JVM tests
@@ -91,7 +93,7 @@ jobs:
         run: xvfb-run -a ./gradlew --no-daemon :core:jvmTest :app:desktopTest
       - name: Test reports
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: test-reports-linux
           path: android/*/build/reports/tests/
@@ -109,7 +111,7 @@ jobs:
           mkdir -p ../dist
           # A fixed name, so releases/latest/download/… links never change.
           cp app/build/compose/binaries/main/deb/*.deb ../dist/orbt-chess_amd64.deb
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: linux
           path: dist/
@@ -123,11 +125,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # MinGW, as Stockfish's own Windows builds (core/.cargo/config.toml links it statically):
       # MSYS2's MINGW64, whose C runtime (msvcrt) is the one Rust's x86_64-pc-windows-gnu
       # links, named by absolute path (the image's own C:\mingw64 is another build).
-      - uses: msys2/setup-msys2@v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         id: msys2
         with:
           msystem: MINGW64
@@ -144,12 +146,12 @@ jobs:
             echo "AR_x86_64_pc_windows_gnu=$(cygpath -w "$bin/ar.exe")"
           } >> "$GITHUB_ENV"
           "$bin/gcc.exe" -v 2>&1 | tail -3
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v5
-      - uses: Swatinem/rust-cache@v2
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
           key: windows-gnu-msys2
@@ -160,17 +162,17 @@ jobs:
           which gcc g++ objdump
           echo "int main() {}" | "$CXX_x86_64_pc_windows_gnu" -x c++ -fsyntax-only -
           rustup target add x86_64-pc-windows-gnu
-          cargo clippy -p orbt-engine -p orbt-ffi --target x86_64-pc-windows-gnu -- -D warnings
+          cargo clippy --locked -p orbt-engine -p orbt-ffi --target x86_64-pc-windows-gnu -- -D warnings
           # Stockfish over Windows' pipes, for real; a crash is run again under gdb for its stack.
           # Arguments of its own, as the app's process has: Stockfish reads the process's command
           # line on Windows (bridge.cpp).
-          if ! cargo test --release -p orbt-engine --target x86_64-pc-windows-gnu -- --test-threads=1; then
+          if ! cargo test --locked --release -p orbt-engine --target x86_64-pc-windows-gnu -- --test-threads=1; then
             for test in target/x86_64-pc-windows-gnu/release/deps/stockfish-*.exe; do
               gdb -batch -ex run -ex 'thread apply all bt 30' --args "$test" --nocapture --test-threads=1
             done
             exit 1
           fi
-          cargo build --release -p orbt-ffi --target x86_64-pc-windows-gnu
+          cargo build --locked --release -p orbt-ffi --target x86_64-pc-windows-gnu
           dll=target/x86_64-pc-windows-gnu/release/opening_core.dll
           # Only Windows' own DLLs, nothing of MinGW's: a PC without it must load the library.
           objdump -p "$dll" | grep 'DLL Name'
@@ -182,7 +184,7 @@ jobs:
         run: ./gradlew --no-daemon :core:jvmTest :app:desktopTest
       - name: Test reports
         if: failure()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: test-reports-windows
           path: android/*/build/reports/tests/
@@ -207,7 +209,7 @@ jobs:
         if: failure()
         working-directory: android
         run: tail -n +1 app/build/compose/logs/*/*.txt || true
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: windows
           path: dist/
@@ -220,7 +222,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           path: dist
           merge-multiple: true
