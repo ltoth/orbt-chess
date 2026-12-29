@@ -195,6 +195,66 @@ fn transposition_counts_as_covered() {
 }
 
 #[test]
+fn lines_on_a_rare_move_order_are_judged_by_the_common_one() {
+    // The lines are stored under 1... e6 (1 game in 20, below the target of 1 in 10); the
+    // common 1... Nf6 transposes into them.
+    let mut tree = RepertoireTree::default();
+    tree.add("d4 e6 c4 Nf6 Nc3");
+    tree.add("d4 Nf6 c4 e6");
+    let mut stats = FixtureStats::default();
+    stats.set("d4", &[("Nf6", 95), ("e6", 5)]);
+    stats.set("d4 Nf6 c4", &[("e6", 100)]);
+    stats.set("d4 e6 c4", &[("Nf6", 100)]);
+    stats.set("d4 e6 c4 Nf6 Nc3", &[("Bb4", 60), ("d5", 40)]);
+    let mut engine = white(10, 10);
+    engine.recompute_all(&tree, &stats.by_epd);
+    let leaf = tree.find("d4 Nf6 c4 e6").unwrap();
+    let canonical = tree.find("d4 e6 c4 Nf6").unwrap();
+    assert_eq!(
+        engine.get(leaf).unwrap().status,
+        Status::Transposition(canonical)
+    );
+    // Both replies to Nc3 are gaps, at the common move order's reach.
+    assert!(close(engine.get(canonical).unwrap().reach.unwrap(), 0.95));
+    let gaps = engine.gaps();
+    assert_eq!(gaps.len(), 2);
+    assert!(close(gaps[0].mass, 0.95 * 0.6));
+    let root = engine.root().unwrap();
+    assert_eq!(root.gap_count, 2);
+    assert!(close(root.completion, 0.0));
+    // The rare move order itself still requires nothing.
+    let rare = tree.find("d4 e6").unwrap();
+    assert_eq!(engine.get(rare).unwrap().status, Status::BelowTarget);
+
+    // Covering one reply, incrementally: one gap left.
+    let bb4 = tree.add("d4 e6 c4 Nf6 Nc3 Bb4 e3");
+    stats.set("d4 e6 c4 Nf6 Nc3 Bb4 e3", &[("O-O", 5)]);
+    let nc3 = tree.find("d4 e6 c4 Nf6 Nc3").unwrap();
+    let epds = tree
+        .subtree(nc3)
+        .iter()
+        .map(|&n| tree[n].epd.clone())
+        .collect();
+    let _ = bb4;
+    engine.update(nc3, &epds, &tree, &stats.by_epd);
+    let mut fresh = white(10, 10);
+    fresh.recompute_all(&tree, &stats.by_epd);
+    assert_eq!(engine.root().unwrap().gap_count, 1);
+    assert_eq!(fresh.root().unwrap().gap_count, 1);
+    assert!(close(
+        engine.root().unwrap().completion,
+        fresh.root().unwrap().completion
+    ));
+
+    // Without the common move order, the lines are below the target again.
+    tree.delete(tree.find("d4 Nf6").unwrap());
+    let d4 = tree.find("d4").unwrap();
+    engine.update(d4, &HashSet::new(), &tree, &stats.by_epd);
+    assert!(close(engine.get(canonical).unwrap().reach.unwrap(), 0.05));
+    assert_eq!(engine.gaps().len(), 1); // 1... Nf6 itself
+}
+
+#[test]
 fn below_target_lines_require_nothing() {
     let mut tree = RepertoireTree::default();
     tree.add("e4 c6");

@@ -179,3 +179,28 @@ fn stages_replayed_from_the_review_log() {
     assert_eq!(stage(-1), (0, 0, 1));
     assert_eq!(stage(0), (0, 0, 0));
 }
+
+#[test]
+fn a_lapsed_move_is_relearning_from_its_first_again() {
+    let day = 86_400;
+    let at = |secs_ago: i64, ivl: i64, kind: RevlogReviewKind| RevlogEntry {
+        ivl,
+        ..entry(secs_ago, 3, 0, kind)
+    };
+    let revlog = vec![
+        at(3 * day, 30, RevlogReviewKind::Review),
+        // Again on a mature move: logged as a review, with the relearning step.
+        at(2 * day, -600, RevlogReviewKind::Review),
+        // The step answered a day later: back to a review interval.
+        at(day, 15, RevlogReviewKind::Relearning),
+    ];
+    let graphs = GraphsContext::new(vec![], 0, 0, revlog, timing(), 0);
+    let stages = graphs.stages_by_day();
+    let stage = |d: i64| {
+        let s = stages.iter().find(|s| s.day == d).unwrap();
+        (s.relearning, s.young, s.mature)
+    };
+    assert_eq!(stage(-3), (0, 0, 1));
+    assert_eq!(stage(-2), (1, 0, 0));
+    assert_eq!(stage(-1), (0, 1, 0));
+}

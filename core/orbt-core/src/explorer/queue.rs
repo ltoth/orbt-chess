@@ -20,9 +20,10 @@ pub type Millis = i64;
 
 /// Lichess publishes no number; nginx limits each user by the tier lila's /auth/check
 /// returns. Measured 2026-10-18 with a normal account, cold cache: 0.7 s got a 429 after 28
-/// requests, 2 s after 61, while 3.5 s ran 136 without one. Lichess's own explorer crawl
-/// script uses 1 s. A 429 slows this down for good.
-pub const BASE_INTERVAL_MS: Millis = 1200;
+/// requests, 2 s after 61, while 3.5 s ran 136 without one: the pace is the one measured
+/// clean (a faster one earns a 60 s pause every minute or so, which also stops the position
+/// on screen, and is slower in the end). A 429 slows this down until the next launch.
+pub const BASE_INTERVAL_MS: Millis = 3500;
 const MAX_INTERVAL_MS: Millis = 10_000;
 const FOCUS_DELAY_MS: Millis = 300;
 const OFFLINE_RETRY_MS: Millis = 30_000;
@@ -375,7 +376,10 @@ impl ExplorerQueue {
             }
             Some((429, r)) => {
                 self.interval = (self.interval * 3 / 2).min(MAX_INTERVAL_MS);
-                let until = now + r.retry_after_secs().map_or(DEFAULT_BAN_MS, |s| s * 1000);
+                // "Retry-After: 0" is no pause at all: the retry would be sent at once, into
+                // the same limit.
+                let pause = r.retry_after_secs().filter(|&s| s > 0);
+                let until = now + pause.map_or(DEFAULT_BAN_MS, |s| s * 1000);
                 if self.banned_until.is_none_or(|b| until > b) {
                     self.banned_until = Some(until);
                     outcome.banned_until = Some(until);
@@ -550,11 +554,11 @@ mod tests {
         let p = q.poll(1_500, TOKEN);
         assert!(p.fetches.is_empty());
         assert_eq!(p.wake_at, Some(1_000 + BASE_INTERVAL_MS));
-        let p = q.poll(2_200, TOKEN);
+        let p = q.poll(1_000 + BASE_INTERVAL_MS, TOKEN);
         assert_eq!(p.fetches[0].epd, epd("d4"));
-        q.on_response(&p.fetches[0], Some(&ok(STATS)), 2_300);
+        q.on_response(&p.fetches[0], Some(&ok(STATS)), 1_100 + BASE_INTERVAL_MS);
         assert_eq!(q.remaining(), 0);
-        q.poll(5_000, TOKEN);
+        q.poll(10_000, TOKEN);
         assert_eq!(q.state(), &QueueState::Idle);
     }
 
@@ -584,6 +588,27 @@ mod tests {
         assert_eq!(q.state(), &QueueState::RateLimited { until: 90_010 });
         let p = q.poll(90_010, TOKEN);
         assert_eq!(p.fetches.len(), 2); // the focus and the retried request
+        // No pause given, or none at all: 60 s.
+        for value in [None, Some("0")] {
+            let mut q = ExplorerQueue::new(None, None);
+            q.request(epd("e4"), db(), 1.0, false);
+            let p = q.poll(0, TOKEN);
+            let headers = value
+                .map(|v| crate::http::Header {
+                    name: "Retry-After".into(),
+                    value: v.into(),
+                })
+                .into_iter()
+                .collect();
+            let response = HttpResponse {
+                status: 429,
+                headers,
+                body: vec![],
+            };
+            let out = q.on_response(&p.fetches[0], Some(&response), 10);
+            assert_eq!(out.banned_until, Some(60_010));
+            assert!(q.poll(20, TOKEN).fetches.is_empty());
+        }
         // A ban persisted from an earlier launch holds too.
         let mut q = ExplorerQueue::new(Some(5_000), None);
         q.request(epd("e4"), db(), 1.0, false);

@@ -42,6 +42,16 @@ pub struct CoverageEngine {
     /// EPD after a reply -> the nodes with such a reply, for `refresh`.
     reply_epd_nodes: HashMap<Epd, BTreeSet<NodeId>>,
     changed_canonicals: BTreeSet<NodeId>,
+    /// node -> its reach along its own moves. `NodeCoverage::reach` is the larger of this and
+    /// `boosts`.
+    own_reach: HashMap<NodeId, Option<f64>>,
+    /// canonical node -> the largest reach of the other move orders into its position (the
+    /// leaves and missing replies that reference it). The lines below a position are judged
+    /// at the reach of the most common way into it: lines entered on a rare move order are
+    /// still required, and their gaps shown, when a common one transposes into them.
+    boosts: HashMap<NodeId, f64>,
+    /// Canonical nodes whose referrers changed: `boosts` is recomputed for them.
+    boost_dirty: BTreeSet<NodeId>,
 }
 
 impl CoverageEngine {
@@ -54,6 +64,9 @@ impl CoverageEngine {
             reply_epds: HashMap::new(),
             reply_epd_nodes: HashMap::new(),
             changed_canonicals: BTreeSet::new(),
+            own_reach: HashMap::new(),
+            boosts: HashMap::new(),
+            boost_dirty: BTreeSet::new(),
         }
     }
 
@@ -76,6 +89,9 @@ impl CoverageEngine {
         self.referrers.clear();
         self.references.clear();
         self.changed_canonicals.clear();
+        self.own_reach.clear();
+        self.boosts.clear();
+        self.boost_dirty.clear();
         self.compute_subtree(RepertoireTree::ROOT, Some(1.0), Mode::Normal, tree, stats);
         // Canonical nodes may have been computed after the nodes that reference them.
         self.changed_canonicals = self.referrers.keys().copied().collect();
@@ -97,7 +113,7 @@ impl CoverageEngine {
             return;
         }
         self.forget_missing(tree);
-        let reach = self.info.get(&node).and_then(|c| c.reach);
+        let reach = self.own_reach.get(&node).copied().flatten();
         let mode = self.mode(node, tree);
         self.compute_subtree(node, reach, mode, tree, stats);
         self.refresh_ancestors(node, tree, stats);
@@ -119,7 +135,7 @@ impl CoverageEngine {
         }
         let before = self.root().map(|r| (r.completion, r.gap_count));
         for &id in ids {
-            if let Some(reach) = self.info.get(&id).map(|c| c.reach) {
+            if let Some(reach) = self.own_reach.get(&id).copied() {
                 let mode = self.mode(id, tree);
                 self.compute_subtree(id, reach, mode, tree, stats);
                 self.refresh_ancestors(id, tree, stats);
@@ -240,7 +256,7 @@ impl CoverageEngine {
         // Each frame: the node, its reach and mode, and the next child to visit.
         let mut stack: Vec<(&RepertoireNode, Option<f64>, Mode, usize)> = Vec::new();
         if let Some(node) = tree.get(id) {
-            self.enter(node, reach, mode);
+            let reach = self.enter(node, reach, mode);
             stack.push((node, reach, mode, 0));
         }
         while let Some((node, reach, mode, next)) = stack.last_mut() {
@@ -273,15 +289,23 @@ impl CoverageEngine {
             } else {
                 Mode::Normal
             };
-            self.enter(child_node, child_reach, child_mode);
+            let child_reach = self.enter(child_node, child_reach, child_mode);
             stack.push((child_node, child_reach, child_mode, 0));
         }
     }
 
-    fn enter(&mut self, node: &RepertoireNode, reach: Option<f64>, mode: Mode) {
+    /// Sets the node's reach from the reach along its own moves, and returns it: the larger
+    /// of that and the reach of the other move orders into its position (`boosts`).
+    fn enter(&mut self, node: &RepertoireNode, reach: Option<f64>, mode: Mode) -> Option<f64> {
+        self.own_reach.insert(node.id, reach);
+        let reach = match (reach, self.boosts.get(&node.id).copied()) {
+            (Some(own), Some(boost)) => Some(own.max(boost)),
+            (own, boost) => own.or(boost),
+        };
         let c = self.info.entry(node.id).or_default();
         c.reach = reach;
         c.counts = mode == Mode::Normal;
+        reach
     }
 
     fn refresh_ancestors(&mut self, id: NodeId, tree: &RepertoireTree, stats: &dyn StatsSource) {
@@ -332,6 +356,13 @@ impl CoverageEngine {
         } else if c.reach.is_some_and(|r| r < t) {
             c.status = Status::BelowTarget;
             c.completion = 1.0;
+            // Nothing is required here, but lines below may be, through a more common move
+            // order into their position (`boosts`): their gaps still count once, here.
+            for child in &node.children {
+                if let Some(ci) = self.info.get(child) {
+                    add_child(&mut c, ci);
+                }
+            }
         } else if let Some(canonical) = node
             .children
             .is_empty()
@@ -515,23 +546,68 @@ impl CoverageEngine {
                 if let Some(r) = self.referrers.get_mut(&o) {
                     r.remove(&id);
                 }
+                self.boost_dirty.insert(o);
             }
         }
         for &c in &canonicals {
             self.referrers.entry(c).or_default().insert(id);
+            self.boost_dirty.insert(c);
         }
         if !canonicals.is_empty() {
             self.references.insert(id, canonicals);
         }
     }
 
-    /// Re-aggregates nodes that reference a canonical node whose completion changed.
+    /// The largest reach of the nodes that reference `canonical`: a leaf with its position,
+    /// or an opponent node with a required reply, not in the tree, that leads into it.
+    fn boost(&self, canonical: NodeId) -> Option<f64> {
+        let referrers = self.referrers.get(&canonical)?;
+        referrers
+            .iter()
+            .filter_map(|r| self.info.get(r))
+            .filter(|c| c.counts)
+            .filter_map(|c| {
+                if c.status == Status::Transposition(canonical) {
+                    return c.reach;
+                }
+                c.replies
+                    .iter()
+                    .filter(|reply| reply.required && reply.transposes_to == Some(canonical))
+                    .map(|reply| reply.reach)
+                    .reduce(f64::max)
+            })
+            .reduce(f64::max)
+    }
+
+    /// Recomputes the lines below canonical nodes whose other move orders changed their
+    /// reach, then re-aggregates nodes that reference a canonical node whose completion
+    /// changed. Each feeds the other (a leaf below one canonical node may reference another),
+    /// so both run until nothing changes.
     fn propagate_transpositions(&mut self, tree: &RepertoireTree, stats: &dyn StatsSource) {
         let mut iterations = 0;
-        while iterations < 10_000
-            && let Some(canonical) = self.changed_canonicals.pop_first()
-        {
+        while iterations < 10_000 {
             iterations += 1;
+            if let Some(canonical) = self.boost_dirty.pop_first() {
+                let boost = self.boost(canonical);
+                if boost == self.boosts.get(&canonical).copied() {
+                    continue;
+                }
+                match boost {
+                    Some(b) => self.boosts.insert(canonical, b),
+                    None => self.boosts.remove(&canonical),
+                };
+                if tree.get(canonical).is_some()
+                    && let Some(own) = self.own_reach.get(&canonical).copied()
+                {
+                    let mode = self.mode(canonical, tree);
+                    self.compute_subtree(canonical, own, mode, tree, stats);
+                    self.refresh_ancestors(canonical, tree, stats);
+                }
+                continue;
+            }
+            let Some(canonical) = self.changed_canonicals.pop_first() else {
+                break;
+            };
             let referrers: Vec<NodeId> = self
                 .referrers
                 .get(&canonical)
@@ -583,6 +659,8 @@ impl CoverageEngine {
             .collect();
         for id in missing {
             self.info.remove(&id);
+            self.own_reach.remove(&id);
+            self.boosts.remove(&id);
             self.set_references(id, BTreeSet::new());
             self.referrers.remove(&id);
         }

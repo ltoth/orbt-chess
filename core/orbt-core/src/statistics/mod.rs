@@ -174,6 +174,11 @@ fn stage_after(entry: &RevlogEntry, before: Option<Stage>) -> Option<Option<Stag
         RevlogReviewKind::Review | RevlogReviewKind::Filtered if entry.ivl > 0 => {
             Some(by_interval(entry.ivl))
         }
+        // A lapse: the review is answered Again and the move goes to its relearning steps
+        // (a negative interval, seconds). The answers of those steps are logged as relearning.
+        RevlogReviewKind::Review | RevlogReviewKind::Filtered if entry.ivl < 0 => {
+            Some(Stage::Relearning)
+        }
         RevlogReviewKind::Review | RevlogReviewKind::Filtered => before,
         RevlogReviewKind::Manual | RevlogReviewKind::Rescheduled if entry.ivl > 0 => {
             Some(by_interval(entry.ivl))
