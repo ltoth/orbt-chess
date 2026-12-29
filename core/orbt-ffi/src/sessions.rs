@@ -22,6 +22,13 @@ pub struct BuilderSession {
 }
 
 impl BuilderSession {
+    /// The builder, moved off a node another device's version removed (`Builder::settle`).
+    fn builder(&self) -> std::sync::MutexGuard<'_, Builder> {
+        let mut b = self.state.lock().expect("builder lock");
+        b.settle(&self.doc.lock());
+        b
+    }
+
     fn act(
         &self,
         f: impl FnOnce(
@@ -30,12 +37,12 @@ impl BuilderSession {
             &dyn orbt_core::coverage::StatsSource,
         ) -> Changes,
     ) -> Changes {
-        let mut b = self.state.lock().expect("builder lock");
+        let mut b = self.builder();
         self.doc.edit(|doc, stats| ((), f(&mut b, doc, stats))).1
     }
 
     fn view<R>(&self, f: impl FnOnce(&Builder, &orbt_core::document::Repertoire) -> R) -> R {
-        let b = self.state.lock().expect("builder lock");
+        let b = self.builder();
         let doc = self.doc.lock();
         f(&b, &doc)
     }
@@ -54,23 +61,23 @@ impl BuilderSession {
     }
 
     pub fn current(&self) -> NodeId {
-        self.state.lock().expect("builder lock").current
+        self.builder().current
     }
 
     pub fn orientation(&self) -> Side {
-        self.state.lock().expect("builder lock").orientation
+        self.builder().orientation
     }
 
     pub fn set_orientation(&self, side: Side) {
-        self.state.lock().expect("builder lock").orientation = side;
+        self.builder().orientation = side;
     }
 
     pub fn draft(&self) -> Vec<PlayedMove> {
-        self.state.lock().expect("builder lock").draft().to_vec()
+        self.builder().draft().to_vec()
     }
 
     pub fn has_draft(&self) -> bool {
-        self.state.lock().expect("builder lock").has_draft()
+        self.builder().has_draft()
     }
 
     /// Position on the board (after the draft).
@@ -124,14 +131,14 @@ impl BuilderSession {
     }
 
     pub fn reach_on_board(&self) -> Option<f64> {
-        let b = self.state.lock().expect("builder lock");
+        let b = self.builder();
         self.doc
             .edit(|doc, stats| (b.reach_on_board(doc, stats), Changes::default()))
             .0
     }
 
     pub fn draft_replies(&self) -> Option<Vec<ReplyInfo>> {
-        let b = self.state.lock().expect("builder lock");
+        let b = self.builder();
         self.doc
             .edit(|doc, stats| (b.draft_replies(doc, stats), Changes::default()))
             .0
@@ -177,7 +184,7 @@ impl BuilderSession {
     }
 
     pub fn discard_draft(&self) {
-        self.state.lock().expect("builder lock").discard_draft();
+        self.builder().discard_draft();
     }
 
     /// A line from the analysis board: saved moves are followed, the rest is the draft.

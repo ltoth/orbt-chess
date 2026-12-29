@@ -304,10 +304,11 @@ final class SyncService {
     private func applyNow(_ sync: RepertoireSync, _ outcome: SyncOutcome) async {
         guard core === sync, let provider, let folder else { return }
         if !outcome.writes.isEmpty || !outcome.deletes.isEmpty {
-            await applyFiles(outcome.writes, outcome.deletes, in: folder.url)
+            await applyFiles(outcome.writes, outcome.deletes, in: folder.url, for: sync)
             await library.refresh()
         }
-        // After the files: a state naming versions not written yet would upload the old ones.
+        // After the files: a state naming versions not written yet would upload the old ones
+        // (a file that could not be written is out of it: `writeFailed`).
         if outcome.saveState {
             let data = sync.savedState(), url = stateFile(provider)
             await Task.detached(priority: .utility) {
@@ -319,7 +320,7 @@ final class SyncService {
     }
 
     /// Writes and deletes the local files; an open repertoire's through its document.
-    private func applyFiles(_ writes: [LocalWrite], _ deletes: [String], in folder: URL) async {
+    private func applyFiles(_ writes: [LocalWrite], _ deletes: [String], in folder: URL, for sync: RepertoireSync) async {
         var remote: [ObjectIdentifier: (document: RepertoireDocument, pgn: Data?, sidecar: Data?, revlog: Data?)] = [:]
         var plain: [LocalWrite] = []
         for write in writes where syncFileKind(name: write.name) != nil {
@@ -335,15 +336,24 @@ final class SyncService {
             }
             remote[ObjectIdentifier(document)] = entry
         }
-        await Task.detached(priority: .utility) {
+        // A file that could not be written still holds its old version: the core is told, so it
+        // merges that one with the remote version again and never uploads it in its place.
+        let failed = await Task.detached(priority: .utility) {
+            var failed: [(name: String, onDisk: Data?)] = []
             for write in plain {
+                let url = folder.appending(path: write.name)
                 do {
-                    try FileAccess.write(write.data, to: folder.appending(path: write.name))
+                    try FileAccess.write(write.data, to: url)
                 } catch {
                     Self.log.error("sync could not write \(write.name): \(error.localizedDescription)")
+                    failed.append((write.name, try? FileAccess.read(url)))
                 }
             }
+            return failed
         }.value
+        for file in failed {
+            sync.writeFailed(name: file.name, onDisk: file.onDisk)
+        }
         for entry in remote.values {
             await entry.document.applyRemote(pgn: entry.pgn, sidecar: entry.sidecar, revlog: entry.revlog)
         }

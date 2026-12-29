@@ -163,8 +163,13 @@ impl Server for Dropbox {
                 let name = name_of(arg["path"].as_str().unwrap());
                 assert_eq!(arg["strict_conflict"], true);
                 let current = self.files.get(&name).map(|f| f.1.clone());
+                // Names differing only in case are one file.
+                let taken = self
+                    .files
+                    .keys()
+                    .any(|k| k.to_lowercase() == name.to_lowercase());
                 let ok = match arg["mode"][".tag"].as_str().unwrap() {
-                    "add" => current.is_none(),
+                    "add" => !taken,
                     "update" => current.as_deref() == arg["mode"]["update"].as_str(),
                     _ => false,
                 };
@@ -208,6 +213,8 @@ struct Drive {
     secret: Option<String>,
     /// Answers without ETags and replaces without preconditions, as Drive v3 does.
     no_etags: bool,
+    /// Folders in the trash: not found any more, and listed as empty.
+    trashed: Vec<String>,
 }
 
 fn percent_decode(s: &str) -> String {
@@ -248,6 +255,12 @@ impl Drive {
         } else {
             with_header(r, "ETag", etag)
         }
+    }
+
+    /// The user puts the app's folder in the trash, files and all.
+    fn trash_folder(&mut self) {
+        self.trashed.extend(self.folder.take());
+        self.files.clear();
     }
 
     fn file_json(&self, id: &str) -> String {
@@ -305,9 +318,17 @@ impl Server for Drive {
             (HttpMethod::Get, "/drive/v3/files") => {
                 let q = &q["q"];
                 if q.contains("mimeType = 'application/vnd.google-apps.folder'") {
+                    assert_eq!(query(&r.url)["orderBy"], "createdTime");
                     let files: Vec<Value> =
                         self.folder.iter().map(|id| json!({"id": id})).collect();
                     return respond(200, json!({ "files": files }).to_string());
+                }
+                if self
+                    .trashed
+                    .iter()
+                    .any(|t| q.starts_with(&format!("'{t}' in parents")))
+                {
+                    return respond(200, r#"{"files": []}"#);
                 }
                 let folder = self.folder.clone().unwrap();
                 assert_eq!(q, &format!("'{folder}' in parents and trashed = false"));
@@ -321,8 +342,9 @@ impl Server for Drive {
             (HttpMethod::Post, "/drive/v3/files") => {
                 let body: Value = serde_json::from_slice(&r.body).unwrap();
                 assert_eq!(body["name"], "ORBT Chess");
-                self.folder = Some("folder-1".into());
-                respond(200, r#"{"id": "folder-1"}"#)
+                let id = format!("folder-{}", self.trashed.len() + 1);
+                self.folder = Some(id.clone());
+                respond(200, json!({ "id": id }).to_string())
             }
             (HttpMethod::Post, "/upload/drive/v3/files") => {
                 assert_eq!(q["uploadType"], "multipart");
@@ -1362,4 +1384,189 @@ impl Refreshing for Drive {
         let file = self.files.values().find(|f| f.0 == "Najdorf.pgn");
         file.unwrap().1.clone()
     }
+}
+
+const D6: &str = "[Event \"Najdorf\"]\n\n1. e4 c5 2. Nf3 d6 *\n";
+const NC6: &str = "[Event \"Najdorf\"]\n\n1. e4 c5 2. Nf3 Nc6 *\n";
+
+fn both_lines() -> Vec<String> {
+    vec!["e4 c5 Nf3 Nc6".to_owned(), "e4 c5 Nf3 d6".to_owned()]
+}
+
+/// Drive as it is (no ETags) and two devices that both have the Najdorf, synced.
+fn two_drive_devices() -> (Drive, Device, Device) {
+    let mut server = Drive {
+        access: TOKEN.into(),
+        no_etags: true,
+        ..Drive::default()
+    };
+    let mut a = Device::drive();
+    a.edit("Najdorf.pgn", E4);
+    a.sync(&mut server);
+    let mut b = Device::drive();
+    b.sync(&mut server);
+    assert_eq!(a.local, b.local);
+    (server, a, b)
+}
+
+#[test]
+fn drive_lists_again_before_a_write_when_its_listing_is_old() {
+    let (mut server, mut a, mut b) = two_drive_devices();
+    // Right after a listing, an edit uploads with no other request.
+    a.edit("Najdorf.pgn", D6);
+    assert_eq!(a.run(&mut server), [SyncOpKind::Upload]);
+    b.sync(&mut server);
+
+    // B edits and uploads; A, in front all along, edits half an hour after its last listing.
+    b.edit("Najdorf.pgn", NC6);
+    b.sync(&mut server);
+    a.now += 1_800_000;
+    a.edit("Najdorf.pgn", E4);
+    let sent = a.run(&mut server);
+    assert_eq!(sent[..2], [SyncOpKind::List, SyncOpKind::Download]);
+    // B's line is still there, on both.
+    b.sync(&mut server);
+    assert_eq!(a.local, b.local);
+    assert!(lines(&a.local["Najdorf.pgn"]).contains(&"e4 c5 Nf3 Nc6".to_owned()));
+}
+
+#[test]
+fn drive_does_not_trash_a_file_edited_since_an_old_listing() {
+    let (mut server, mut a, mut b) = two_drive_devices();
+    b.edit("Najdorf.pgn", NC6);
+    b.sync(&mut server);
+    // A deletes it long after its last listing: the edit wins, as everywhere.
+    a.now += 1_800_000;
+    a.remove("Najdorf.pgn");
+    let sent = a.run(&mut server);
+    assert!(!sent.contains(&SyncOpKind::Delete), "{sent:?}");
+    assert_eq!(server.files.len(), 1);
+    assert_eq!(a.local["Najdorf.pgn"], NC6.as_bytes());
+}
+
+#[test]
+fn a_drive_folder_in_the_trash_deletes_nothing_here() {
+    let (mut server, mut a, mut b) = two_drive_devices();
+    server.trash_folder();
+    let sent = a.sync(&mut server);
+    assert!(sent.contains(&SyncOpKind::CreateFolder), "{sent:?}");
+    // Still here, and uploaded to the new folder, where the next repertoire goes too.
+    assert_eq!(a.local["Najdorf.pgn"], E4.as_bytes());
+    assert_eq!(server.folder.as_deref(), Some("folder-2"));
+    assert_eq!(server.files.len(), 1);
+    a.edit("Caro.pgn", D6);
+    a.sync(&mut server);
+    assert_eq!(a.local.len(), 2);
+    b.sync(&mut server);
+    assert_eq!(a.local, b.local);
+
+    // A folder emptied by another device is believed, after one look at the folder.
+    b.remove("Najdorf.pgn");
+    b.remove("Caro.pgn");
+    b.sync(&mut server);
+    let sent = a.sync(&mut server);
+    assert_eq!(
+        sent,
+        [SyncOpKind::List, SyncOpKind::FindFolder, SyncOpKind::List]
+    );
+    assert!(a.local.is_empty());
+}
+
+#[test]
+fn a_device_moves_to_the_folder_every_device_settles_on() {
+    let (mut server, a, _) = two_drive_devices();
+    // Another device made a folder of its own at the same moment; that one is the older.
+    let state = a.engine.saved_state();
+    server.folder = Some("folder-0".into());
+    server.files.clear();
+    let mut engine = SyncEngine::drive(&state);
+    engine.set_credentials(Some(TOKEN.into()), Some(3_600_000), None);
+    let mut relaunched = Device::with(engine);
+    relaunched.edit("Najdorf.pgn", E4);
+    let sent = relaunched.sync(&mut server);
+    assert_eq!(sent[0], SyncOpKind::FindFolder);
+    assert_eq!(relaunched.local["Najdorf.pgn"], E4.as_bytes());
+    assert_eq!(server.files.len(), 1);
+}
+
+#[test]
+fn drive_files_sharing_a_name_are_merged_into_one() {
+    let (mut server, mut a, _) = two_drive_devices();
+    a.edit("Najdorf.pgn", D6);
+    a.sync(&mut server);
+    // Another device created a file of this name before it saw A's.
+    let other = (
+        "Najdorf.pgn".to_owned(),
+        NC6.as_bytes().to_vec(),
+        "x".to_owned(),
+    );
+    server.files.insert("file-0".into(), other);
+    a.sync(&mut server);
+    assert_eq!(lines(&a.local["Najdorf.pgn"]), both_lines());
+    assert_eq!(lines(&server.files["file-0"].1), both_lines());
+    // A device new to the folder takes that one too.
+    let mut c = Device::drive();
+    c.sync(&mut server);
+    assert_eq!(c.local, a.local);
+}
+
+#[test]
+fn a_dropbox_rename_changing_only_the_case_deletes_the_old_name_first() {
+    let mut server = Dropbox::new();
+    let (mut a, mut b) = two_synced_devices(&mut server);
+    let pgn = a.local["Najdorf.pgn"].clone();
+    a.remove("Najdorf.pgn");
+    a.edit("NAJDORF.pgn", pgn.clone());
+    let sent = a.sync(&mut server);
+    let delete = sent.iter().position(|k| *k == SyncOpKind::Delete);
+    let upload = sent.iter().position(|k| *k == SyncOpKind::Upload);
+    assert!(delete.is_some() && delete < upload, "{sent:?}");
+    assert!(a.engine.unsynced_files().is_empty());
+    assert!(server.files.contains_key("NAJDORF.pgn"));
+    assert!(!server.files.contains_key("Najdorf.pgn"));
+    b.sync(&mut server);
+    assert_eq!(a.local, b.local);
+
+    // Two repertoires differing only in case: the second cannot be there. It waits, with no
+    // request going round.
+    a.edit("najdorf.pgn", pgn);
+    let sent = a.sync(&mut server);
+    assert!(!sent.contains(&SyncOpKind::Upload), "{sent:?}");
+    assert_eq!(a.engine.unsynced_files(), ["najdorf.pgn"]);
+}
+
+#[test]
+fn a_file_that_keeps_conflicting_is_left_alone() {
+    // A name the folder refuses although its listing does not show why.
+    let mut server = Dropbox::new();
+    server.put("Najdorf.PGN", E4.as_bytes());
+    let mut a = Device::dropbox();
+    a.edit("Najdorf.pgn", E4);
+    // Not listed under a name the sync handles, so nothing is known to be in the way.
+    let sent = a.sync(&mut server);
+    let uploads = sent.iter().filter(|k| **k == SyncOpKind::Upload).count();
+    assert_eq!(uploads, 3, "{sent:?}");
+    assert_eq!(a.engine.unsynced_files(), ["Najdorf.pgn"]);
+    assert_eq!(a.engine.state(), &SyncState::Idle);
+}
+
+#[test]
+fn a_write_that_failed_is_merged_again_not_uploaded_over() {
+    let mut server = Dropbox::new();
+    let (mut a, mut b) = two_synced_devices(&mut server);
+    b.edit("Najdorf.pgn", NC6);
+    b.sync(&mut server);
+    // A downloads it, but its file could not be written: it still holds the old version.
+    a.sync(&mut server);
+    a.local.insert("Najdorf.pgn".into(), E4.into());
+    a.engine.write_failed("Najdorf.pgn", Some(E4.into()));
+    let state = String::from_utf8(a.engine.saved_state()).unwrap();
+    assert!(!state.contains("Najdorf.pgn"), "{state}");
+    assert!(state.contains("Najdorf.otrep.json"));
+    // Left alone until the next sync or edit; then an edit of the old version merges.
+    assert!(a.run(&mut server).is_empty());
+    a.edit("Najdorf.pgn", D6);
+    a.sync(&mut server);
+    assert_eq!(lines(&a.local["Najdorf.pgn"]), both_lines());
+    assert_eq!(lines(&server.files["Najdorf.pgn"].0), both_lines());
 }

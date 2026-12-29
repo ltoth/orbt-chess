@@ -1459,6 +1459,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_opening_core_checksum_method_repertoiresync_unsynced_files(
     ): Int
+    external fun uniffi_opening_core_checksum_method_repertoiresync_write_failed(
+    ): Int
     external fun uniffi_opening_core_checksum_method_synclistener_wake(
     ): Int
     external fun uniffi_opening_core_checksum_constructor_analysissession_new(
@@ -2120,6 +2122,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_opening_core_fn_method_repertoiresync_unsynced_files(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_opening_core_fn_method_repertoiresync_write_failed(`ptr`: Long,`name`: RustBuffer.ByValue,`onDisk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_opening_core_fn_clone_synclistener(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     external fun uniffi_opening_core_fn_free_synclistener(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -3405,6 +3409,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_opening_core_checksum_method_repertoiresync_unsynced_files() and 0xFFFF) != 44751) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_opening_core_checksum_method_repertoiresync_write_failed() and 0xFFFF) != 50218) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_opening_core_checksum_method_synclistener_wake() and 0xFFFF) != 37328) {
@@ -11899,6 +11906,12 @@ public interface RepertoireSyncInterface {
      */
     fun `unsyncedFiles`(): List<kotlin.String>
     
+    /**
+     * A file of `SyncOutcome::writes` could not be written; `on_disk` is what the file holds
+     * (None: there is none). Call before saving the state.
+     */
+    fun `writeFailed`(`name`: kotlin.String, `onDisk`: kotlin.ByteArray?)
+    
     companion object
 }
 
@@ -12237,6 +12250,24 @@ open class RepertoireSync: Disposable, AutoCloseable, RepertoireSyncInterface
     }
     )
     }
+    
+
+    
+    /**
+     * A file of `SyncOutcome::writes` could not be written; `on_disk` is what the file holds
+     * (None: there is none). Call before saving the state.
+     */override fun `writeFailed`(`name`: kotlin.String, `onDisk`: kotlin.ByteArray?)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_opening_core_fn_method_repertoiresync_write_failed(
+        it,
+        
+        FfiConverterString.lower(`name`),
+        FfiConverterOptionalByteArray.lower(`onDisk`),_status)
+}
+    }
+    
     
 
     

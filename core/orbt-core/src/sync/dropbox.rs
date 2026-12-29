@@ -382,6 +382,10 @@ impl Provider for Dropbox {
         read(r, |_| Some(()))
     }
 
+    fn folds_case(&self) -> bool {
+        true
+    }
+
     fn watch(&self, cursor: &str) -> Option<HttpRequest> {
         // No token: the cursor is the credential.
         Some(

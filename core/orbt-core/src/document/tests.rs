@@ -153,7 +153,7 @@ fn answering_counts_saves_and_logs() {
     let counts = doc.study_counts(&t);
     assert_eq!(counts.new, 3); // e4, Nf3, d4
     let start = ChessPosition::start().epd();
-    let (card, changes) = doc.answer(&start, 0, Rating::Good, false, 3000, &t);
+    let (card, changes) = doc.answer(&start, 0, Rating::Good, false, 3000, &t, 0);
     assert_eq!(card.queue, CardQueue::Learn);
     assert_eq!(
         changes.save_sidecar_after_ms,
@@ -203,7 +203,7 @@ fn a_remote_sidecar_equal_to_ours_but_its_summary_is_not_written_back() {
     let mut doc = open();
     let t = timing();
     let start = ChessPosition::start().epd();
-    doc.answer(&start, 0, Rating::Good, false, 3000, &t);
+    doc.answer(&start, 0, Rating::Good, false, 3000, &t, 0);
     let bytes = doc.sidecar_to_save(&t).unwrap();
     doc.sidecar_saved(bytes.clone());
 
@@ -264,4 +264,98 @@ fn coverage_requests_only_while_a_screen_shows() {
 fn line_text_numbers_moves() {
     let doc = open();
     assert_eq!(doc.line_text(find(&doc, "e4 c5 Nf3")), "1. e4 c5 2. Nf3");
+}
+
+#[test]
+fn answers_given_during_an_append_stay_for_the_next_one() {
+    let mut doc = open();
+    let t = timing();
+    let start = ChessPosition::start().epd();
+    doc.answer(&start, 0, Rating::Good, false, 3000, &t, 0);
+    let first = doc.revlog_to_append().unwrap();
+    // Answered while those lines are being appended to the file.
+    let next = doc.tree()[find(&doc, "e4 c5")].epd.clone();
+    doc.answer(&next, 1, Rating::Good, false, 3000, &t, 0);
+    doc.revlog_appended();
+    let second = doc.revlog_to_append().unwrap();
+    assert_eq!(second.iter().filter(|&&b| b == b'\n').count(), 1);
+    assert_ne!(first, second);
+    doc.revlog_appended();
+    assert!(doc.revlog_to_append().is_none());
+}
+
+#[test]
+fn answers_in_the_same_second_get_ids_of_their_own() {
+    let mut doc = open();
+    let t = timing();
+    let start = ChessPosition::start().epd();
+    let next = doc.tree()[find(&doc, "e4 c5")].epd.clone();
+    // The same millisecond, even.
+    doc.answer(&start, 0, Rating::Good, false, 300, &t, t.now * 1000 + 250);
+    doc.answer(&next, 1, Rating::Good, false, 300, &t, t.now * 1000 + 250);
+    // A clock that tells another second is not mixed in.
+    doc.answer(&start, 0, Rating::Good, false, 300, &t, 77);
+    let ids: Vec<i64> = doc.review_log(&[]).iter().map(|e| e.id).collect();
+    let first = t.now * 1000 + 250;
+    assert_eq!(ids, vec![first, first + 1, first + 2]);
+}
+
+#[test]
+fn an_edit_made_during_a_save_keeps_the_pgn_dirty() {
+    let mut doc = open();
+    let nf3 = find(&doc, "e4 c5 Nf3");
+    doc.add_move("g7g6", nf3, &no_stats());
+    let text = doc.pgn_to_save().unwrap();
+    // Edited while that text is being written.
+    doc.add_move("b8c6", nf3, &no_stats());
+    doc.pgn_saved(text);
+    // Another device's version before the second save: merged, the edit kept.
+    doc.remote_pgn("1. e4 c5 2. Nf3 e6 *\n", &no_stats());
+    assert!(doc.tree().find_san("e4 c5 Nf3 Nc6").is_some());
+    assert!(doc.tree().find_san("e4 c5 Nf3 e6").is_some());
+
+    // Saved with nothing in between: the next remote version replaces the tree.
+    let text = doc.pgn_to_save().unwrap();
+    doc.pgn_saved(text);
+    doc.remote_pgn("1. e4 c5 2. Nf3 e6 *\n", &no_stats());
+    assert!(doc.tree().find_san("e4 c5 Nf3 Nc6").is_none());
+}
+
+#[test]
+fn a_remote_pgn_keeps_the_ids_of_the_moves_it_has() {
+    let mut doc = open();
+    let before = doc.tree().count() as u32;
+    let lines = ["e4", "e4 c5", "e4 c5 Nf3", "e4 c5 Nf3 d6"];
+    let ids: Vec<u32> = lines.iter().map(|l| find(&doc, l)).collect();
+    let d4 = find(&doc, "e4 c5 Nf3 d6 d4");
+    // Another device added a line earlier in the file and deleted 3. d4.
+    let remote = "1. d4 (1. e4 c5 2. Nf3 d6 (2... Nc6 3. Bb5)) 1... d5 2. c4 *\n";
+    let changes = doc.remote_pgn(remote, &no_stats());
+    assert!(changes.tree_changed);
+    for (line, id) in lines.iter().zip(&ids) {
+        assert_eq!(find(&doc, line), *id, "{line}");
+    }
+    assert!(doc.tree().get(d4).is_none());
+    assert!(doc.tree_before_remote().unwrap().get(d4).is_some());
+    for line in ["d4", "d4 d5 c4", "e4 c5 Nf3 Nc6 Bb5"] {
+        assert!(find(&doc, line) >= before, "{line}");
+    }
+    // The same tree as a fresh load of that file, but for the ids.
+    let fresh = RepertoireTree::from_pgn(remote);
+    assert_eq!(doc.tree().pgn_text(), fresh.pgn_text());
+    assert_eq!(doc.tree().count(), fresh.count());
+    for node in doc.tree().nodes() {
+        assert_eq!(
+            doc.tree().nodes_at(&node.epd).len(),
+            fresh.nodes_at(&node.epd).len()
+        );
+        for &child in &node.children {
+            assert!(doc.tree().is_ancestor(node.id, child));
+            assert!(child > node.id);
+        }
+    }
+    // Edits go on from there.
+    let (added, _) = doc.add_move("g8f6", find(&doc, "d4"), &no_stats());
+    assert_eq!(doc.line_text(added.unwrap()), "1. d4 Nf6");
+    assert!(doc.pgn_to_save().is_some());
 }

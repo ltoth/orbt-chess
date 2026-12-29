@@ -21,6 +21,14 @@
 //! Edits made offline upload later. One request at a time, plus Dropbox's long poll while
 //! `set_watching(true)`.
 //!
+//! Where a write cannot be conditional (Drive), the folder is listed again right before it
+//! (`FRESH_LISTING_MS`), so a version another device uploaded since the last sync is merged,
+//! not replaced. Drive allows several files of one name and several folders: the engine uses
+//! the folder made first and, of files sharing a name, the one with the lowest id, on every
+//! device; a file that is not the one this device last synced (another id) is merged, never
+//! taken as it is. Where names ignore case (Dropbox), a file whose other spelling is still
+//! there waits until that one is deleted (a rename changing only the case).
+//!
 //! Differences: merges are unions, not three-way, with the merges iCloud conflict versions
 //! already use; the base only decides whether to merge. So a line deleted on one device while
 //! the other also edited the file comes back, as with an iCloud conflict; a deletion alone
@@ -49,6 +57,10 @@ const UNAVAILABLE_PAUSE_MS: Millis = 30_000;
 const FAILED_PAUSE_MS: Millis = 300_000;
 /// Refresh the access token this long before it expires.
 const TOKEN_MARGIN_MS: Millis = 60_000;
+/// Without conditional writes, a listing older than this is made again before a write.
+const FRESH_LISTING_MS: Millis = 5_000;
+/// Conflicts in a row after which a file is left alone until the next `sync_now` or edit.
+const MAX_CONFLICTS: u8 = 3;
 const STATE_VERSION: i64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +319,8 @@ struct Entry {
     needs_download: bool,
     /// An answer this engine can't act on: left alone until the next `sync_now`.
     failed: bool,
+    /// Conflicting answers in a row (`MAX_CONFLICTS`).
+    conflicts: u8,
 }
 
 impl Entry {
@@ -363,6 +377,12 @@ pub struct SyncEngine {
     unauthorized: u32,
     folder: Option<String>,
     folder_missing: bool,
+    /// The folder was looked up since the launch, or since a listing that came back empty: a
+    /// saved folder may be in the trash by now (its listing is then empty, not an error), or
+    /// not the one every device settles on.
+    folder_checked: bool,
+    /// An empty listing made the engine look the folder up again; the next one is believed.
+    empty_checked: bool,
     cursor: Option<String>,
     files: BTreeMap<String, Entry>,
     /// The platform reported its local files (`set_local_files`): before that, a missing local
@@ -371,6 +391,8 @@ pub struct SyncEngine {
     list_due: bool,
     /// At least one full listing arrived: remote files can be compared.
     listed: bool,
+    /// When the latest full listing arrived.
+    listed_at: Option<Millis>,
     listing: Vec<RemoteFile>,
     list_page: Option<String>,
     in_flight: Option<(u64, Pending)>,
@@ -413,11 +435,14 @@ impl SyncEngine {
             unauthorized: 0,
             folder: saved.folder,
             folder_missing: false,
+            folder_checked: false,
+            empty_checked: false,
             cursor: saved.cursor,
             files,
             local_known: false,
             list_due: true,
             listed: false,
+            listed_at: None,
             listing: Vec::new(),
             list_page: None,
             in_flight: None,
@@ -533,11 +558,24 @@ impl SyncEngine {
         entry.failed = false;
     }
 
+    /// The platform could not write a file of `SyncOutcome::writes`; `on_disk` is what the
+    /// file holds (None: there is none). The engine forgets the version it took in, so the
+    /// state saved next does not name it, and the file is downloaded and merged again after
+    /// the next `sync_now` or edit; until then it is left alone.
+    pub fn write_failed(&mut self, name: &str, on_disk: Option<Vec<u8>>) {
+        if let Some(entry) = self.files.get_mut(name) {
+            entry.local = on_disk;
+            entry.base = None;
+            entry.failed = true;
+        }
+    }
+
     /// Look for changes from other devices (on open, on focus) and retry what failed.
     pub fn sync_now(&mut self) {
         self.list_due = true;
         for entry in self.files.values_mut() {
             entry.failed = false;
+            entry.conflicts = 0;
         }
         self.paused_until = None;
         self.offline_until = None;
@@ -576,6 +614,7 @@ impl SyncEngine {
         if !self.local_known || !self.listed {
             return None;
         }
+        let folds_case = self.provider.folds_case();
         self.files.iter().find_map(|(name, e)| {
             if e.failed {
                 return None;
@@ -584,9 +623,13 @@ impl SyncEngine {
             let action = match (&local, &e.remote, &e.base) {
                 (_, Some(_), _) if e.needs_download => Action::Download,
                 (None, None, _) => Action::Forget,
-                (Some(_), None, None) => Action::Upload,
-                // Deleted remotely: resolved when the listing came in; this one changed since.
-                (Some(_), None, Some(_)) => Action::Upload,
+                // Renamed changing only the case: the old spelling is deleted first.
+                (Some(_), None, _) if folds_case && self.other_spelling_remote(name) => {
+                    return None;
+                }
+                // New here, or deleted remotely (resolved when the listing came in) and changed
+                // here since.
+                (Some(_), None, _) => Action::Upload,
                 (_, Some(_), None) => Action::Download,
                 (_, Some(r), Some(b)) if r.rev != b.rev => Action::Download,
                 (None, Some(_), Some(_)) => Action::Delete,
@@ -595,6 +638,23 @@ impl SyncEngine {
             };
             Some((name.clone(), action))
         })
+    }
+
+    /// Whether the folder has this file under another spelling (the same name but for case).
+    fn other_spelling_remote(&self, name: &str) -> bool {
+        let folded = name.to_lowercase();
+        self.files
+            .iter()
+            .any(|(other, e)| other != name && e.remote.is_some() && other.to_lowercase() == folded)
+    }
+
+    /// Whether the listing is too old to write by, where writes are not conditional.
+    fn listing_stale(&self, action: &Action, now: Millis) -> bool {
+        matches!(action, Action::Upload | Action::Delete)
+            && !self.provider.conditional_writes()
+            && self
+                .listed_at
+                .is_none_or(|at| !(0..=FRESH_LISTING_MS).contains(&(now - at)))
     }
 
     fn next_id(&mut self) -> u64 {
@@ -747,12 +807,17 @@ impl SyncEngine {
             List,
             File(String, Action),
         }
-        let work = if self.folder.is_none() {
+        let work = if self.folder.is_none() || !self.folder_checked {
             Work::Folder
         } else if self.list_due {
             Work::List
         } else if let Some((name, action)) = self.next_file_action() {
-            Work::File(name, action)
+            if self.listing_stale(&action, now) {
+                self.list_due = true;
+                Work::List
+            } else {
+                Work::File(name, action)
+            }
         } else {
             return Ok(None);
         };
@@ -773,6 +838,7 @@ impl SyncEngine {
             Work::Folder => match self.provider.find_folder(&token) {
                 None => {
                     self.folder = Some(String::new());
+                    self.folder_checked = true;
                     return self.next_op(now);
                 }
                 Some(_) if self.folder_missing => {
@@ -929,7 +995,23 @@ impl SyncEngine {
                             if listing.cursor.is_some() {
                                 self.cursor = listing.cursor;
                             }
-                            self.listing_complete(&mut outcome);
+                            let empty = !self.listing.iter().any(|f| file_kind(&f.name).is_some());
+                            let synced = self.files.values().any(|e| e.base.is_some());
+                            if empty
+                                && synced
+                                && !self.empty_checked
+                                && self.provider.find_folder("").is_some()
+                            {
+                                // Everything synced is gone: before deleting it all here, see
+                                // that the folder is still the one (a folder in the trash lists
+                                // as empty). The listing after that is believed.
+                                self.empty_checked = true;
+                                self.folder_checked = false;
+                                self.restart_listing();
+                            } else {
+                                self.empty_checked = false;
+                                self.listing_complete(now, &mut outcome);
+                            }
                         }
                     }
                 }
@@ -937,6 +1019,7 @@ impl SyncEngine {
                     // The app's folder is gone: find or make it again.
                     self.folder = None;
                     self.folder_missing = false;
+                    self.folder_checked = false;
                     self.restart_listing();
                 }
                 other => {
@@ -957,6 +1040,8 @@ impl SyncEngine {
                     self.unauthorized = 0;
                     if self.files.get(&name).is_some_and(|e| e.local.is_none()) {
                         self.files.remove(&name);
+                    } else if let Some(entry) = self.files.get_mut(&name) {
+                        entry.conflicts = 0;
                     }
                     outcome.save_state = true;
                 }
@@ -979,6 +1064,7 @@ impl SyncEngine {
         }
         self.folder = Some(folder);
         self.folder_missing = false;
+        self.folder_checked = true;
         outcome.save_state = true;
     }
 
@@ -987,16 +1073,33 @@ impl SyncEngine {
         self.list_page = None;
     }
 
-    fn listing_complete(&mut self, outcome: &mut SyncOutcome) {
+    fn listing_complete(&mut self, now: Millis, outcome: &mut SyncOutcome) {
         self.list_due = false;
         self.listed = true;
-        let mut remote: BTreeMap<String, RemoteFile> = std::mem::take(&mut self.listing)
-            .into_iter()
-            .filter(|f| file_kind(&f.name).is_some())
-            .map(|f| (f.name.clone(), f))
-            .collect();
+        self.listed_at = Some(now);
+        // Of files sharing a name (Drive allows it: two devices each created one), the one
+        // with the lowest id, so every device picks the same.
+        let mut remote: BTreeMap<String, RemoteFile> = BTreeMap::new();
+        for file in std::mem::take(&mut self.listing) {
+            if file_kind(&file.name).is_none() {
+                continue;
+            }
+            match remote.get(&file.name) {
+                Some(first) if first.id <= file.id => {}
+                _ => {
+                    remote.insert(file.name.clone(), file);
+                }
+            }
+        }
         for (name, entry) in self.files.iter_mut() {
             entry.remote = remote.remove(name);
+            // Another file than the one synced last (made again, or the other of two with
+            // this name): not a newer version of it, so it is merged, not taken as it is.
+            if let (Some(remote), Some(base)) = (&entry.remote, &entry.base)
+                && remote.id != base.id
+            {
+                entry.base = None;
+            }
         }
         for (name, file) in remote {
             self.files.insert(
@@ -1115,6 +1218,7 @@ impl SyncEngine {
                     hash,
                 });
                 entry.remote = Some(stored.file);
+                entry.conflicts = 0;
                 outcome.save_state = true;
             }
             Answer::Conflict => self.conflict(name),
@@ -1130,10 +1234,17 @@ impl SyncEngine {
         }
     }
 
-    /// Changed remotely since the version a request was conditional on.
+    /// Changed remotely since the version a request was conditional on: listed and downloaded
+    /// again. A file that keeps conflicting (the listing does not show what is in its way) is
+    /// left alone until the next `sync_now` or edit, so the requests do not go round forever.
     fn conflict(&mut self, name: &str) {
         if let Some(entry) = self.files.get_mut(name) {
             entry.needs_download = true;
+            entry.conflicts = entry.conflicts.saturating_add(1);
+            if entry.conflicts >= MAX_CONFLICTS {
+                entry.conflicts = 0;
+                entry.failed = true;
+            }
         }
         self.list_due = true;
     }

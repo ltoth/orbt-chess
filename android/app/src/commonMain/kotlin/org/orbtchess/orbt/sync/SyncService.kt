@@ -32,6 +32,7 @@ import org.orbtchess.orbt.storage.Documents
 import org.orbtchess.orbt.storage.FileAccess
 import org.orbtchess.orbt.storage.RepertoireDocument
 import java.io.File
+import java.io.IOException
 import java.lang.ref.WeakReference
 import java.util.logging.Logger
 
@@ -268,14 +269,22 @@ class SyncService(
         applying.withLock {
             if (core !== sync) return
             if (outcome.writes.isNotEmpty() || outcome.deletes.isNotEmpty()) {
-                applyFiles(outcome.writes, outcome.deletes)
+                applyFiles(sync, outcome.writes, outcome.deletes)
                 documents.library.refresh()
             }
-            // After the files: a state naming versions not written yet would upload the old ones.
+            // After the files: a state naming versions not written yet would upload the old ones
+            // (a file that could not be written is out of it: `writeFailed`). A state that cannot
+            // be saved leaves the older one, which only merges more at the next launch.
             val provider = provider
             if (outcome.saveState && provider != null) {
                 val data = sync.savedState()
-                withContext(Dispatchers.IO) { FileAccess.write(data, stateFile(provider)) }
+                withContext(Dispatchers.IO) {
+                    try {
+                        FileAccess.write(data, stateFile(provider))
+                    } catch (e: IOException) {
+                        log.warning("sync could not save its state: ${e.message}")
+                    }
+                }
             }
         }
         outcome.needs?.let { need(sync, it) }
@@ -283,14 +292,30 @@ class SyncService(
     }
 
     /** Writes and deletes the local files; an open repertoire's through its document. */
-    private suspend fun applyFiles(writes: List<LocalWrite>, deletes: List<String>) {
+    private suspend fun applyFiles(sync: RepertoireSync, writes: List<LocalWrite>, deletes: List<String>) {
         class Remote(var pgn: ByteArray? = null, var sidecar: ByteArray? = null, var revlog: ByteArray? = null)
         val open = mutableMapOf<RepertoireDocument, Remote>()
         val folder = folderOf()
         for (write in writes) {
             val document = documentOf(write.name)
             if (document == null) {
-                withContext(Dispatchers.IO) { FileAccess.write(write.data, File(folder, write.name)) }
+                // A file that could not be written still holds its old version: the core is told,
+                // so it merges that one with the remote version again and never uploads it in
+                // its place.
+                val file = File(folder, write.name)
+                val failed = withContext(Dispatchers.IO) {
+                    try {
+                        FileAccess.write(write.data, file)
+                        false
+                    } catch (e: IOException) {
+                        log.warning("sync could not write ${write.name}: ${e.message}")
+                        true
+                    }
+                }
+                if (failed) {
+                    val onDisk = withContext(Dispatchers.IO) { runCatching { FileAccess.read(file) }.getOrNull() }
+                    sync.writeFailed(write.name, onDisk)
+                }
                 continue
             }
             val remote = open.getOrPut(document) { Remote() }

@@ -359,6 +359,12 @@ impl RepertoireSync {
         self.update(|e| e.local_changed(&name, data));
     }
 
+    /// A file of `SyncOutcome::writes` could not be written; `on_disk` is what the file holds
+    /// (None: there is none). Call before saving the state.
+    pub fn write_failed(&self, name: String, on_disk: Option<Vec<u8>>) {
+        self.update(|e| e.write_failed(&name, on_disk));
+    }
+
     /// On open and on focus: look for changes from other devices.
     pub fn sync_now(&self) {
         self.update(SyncEngine::sync_now);
