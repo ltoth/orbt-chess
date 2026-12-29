@@ -44,6 +44,12 @@ class Documents(
     /** Opens (or returns the already open) document for a library entry. The files are read
      *  and parsed in the background; concurrent calls for the same entry share one load. */
     suspend fun open(entry: RepertoireEntry): RepertoireDocument? {
+        // Someone wants it open: [borrow] no longer closes it.
+        borrowed.remove(entry.id)
+        return opened(entry)
+    }
+
+    private suspend fun opened(entry: RepertoireEntry): RepertoireDocument? {
         documents[entry.id]?.let { return it }
         opening[entry.id]?.let { return it.await() }
         val task = scope.async {
@@ -78,6 +84,34 @@ class Documents(
         }
         if (!task.isCompleted) opening[entry.id] = task
         return task.await()
+    }
+
+    /** Entries open only for a [borrow]. */
+    private val borrowed = mutableSetOf<String>()
+
+    /**
+     * Runs `body` with the entry's document, opened for the moment when it is not open, then
+     * saved and closed again; null when it cannot be opened. A document that was open before, or
+     * that someone opened meanwhile ([open]), stays open: closing it would leave their screen
+     * with a document that saves nothing any more.
+     */
+    suspend fun <T> borrow(entry: RepertoireEntry, body: suspend (RepertoireDocument) -> T): T? {
+        val wasOpen = documents.containsKey(entry.id) || opening.containsKey(entry.id)
+        // Before the files are read: an [open] during the load already counts.
+        if (!wasOpen) borrowed += entry.id
+        val document = opened(entry)
+        if (document == null) {
+            borrowed.remove(entry.id)
+            return null
+        }
+        try {
+            return body(document)
+        } finally {
+            if (!wasOpen) {
+                document.flush()
+                if (borrowed.remove(entry.id) && documents[document.entryId] === document) close(document.entryId)
+            }
+        }
     }
 
     suspend fun rename(document: RepertoireDocument, name: String) {

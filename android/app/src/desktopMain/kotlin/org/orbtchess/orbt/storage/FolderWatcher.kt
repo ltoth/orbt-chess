@@ -283,10 +283,8 @@ class FolderWatcher(
                         log.warning("conflict copy ${copy.name}: ${originalName} is not set up, left as it is")
                         return
                     }
-                    val opened = documents.open(entry) ?: return
-                    opened.mergeConflictCopy(pgn = copy.data)
-                    opened.flush()
-                    documents.close(entry.id)
+                    // Left open when the user opened it meanwhile (`Documents.borrow`).
+                    documents.borrow(entry) { it.mergeConflictCopy(pgn = copy.data) } ?: return
                 }
             }
             FileKind.SIDECAR -> {

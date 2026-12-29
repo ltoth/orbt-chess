@@ -2,4 +2,4 @@
 source: orbt-core/tests/snapshot_pgn.rs
 expression: tree.pgn_text()
 ---
-1. e4 e5 *
+1. e4 e5 2. Ke3 Nc6 (2... Nf6 3. Nc3) *

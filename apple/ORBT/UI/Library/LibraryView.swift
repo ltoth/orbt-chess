@@ -137,11 +137,13 @@ struct LibraryView: View {
             .presentationSizing(.form)
         }
         .fileImporter(isPresented: $showImport, allowedContentTypes: [.pgn, .plainText]) { result in
-            do {
-                let file = try RepertoireLibrary.readImport(result.get())
-                model.setup = SetupRequest(mode: .importing(data: file.data, name: file.name))
-            } catch {
-                errorMessage = error.localizedDescription
+            Task {
+                do {
+                    let file = try await RepertoireLibrary.readImport(result.get())
+                    model.setup = SetupRequest(mode: .importing(data: file.data, name: file.name))
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
             }
         }
         .confirmationDialog("Delete \(deleteEntry?.name ?? "")?", isPresented: Binding(

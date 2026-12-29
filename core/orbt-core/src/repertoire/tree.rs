@@ -85,6 +85,10 @@ pub struct RepertoireTree {
     pub load_warnings: Vec<String>,
     /// Positions whose PGN lines were merged into another node with the same position.
     pub merged_transpositions: usize,
+    /// PGN moves that could not be played, each with everything after it, by the node they
+    /// follow. Not part of the tree; written back where they were (`pgn_moves`), so a save
+    /// never drops what the file had.
+    unplayed: Vec<(NodeId, PgnMove)>,
 }
 
 impl Default for RepertoireTree {
@@ -131,6 +135,7 @@ impl RepertoireTree {
             epd_index: HashMap::from([(epd, vec![Self::ROOT])]),
             load_warnings: Vec::new(),
             merged_transpositions: 0,
+            unplayed: Vec::new(),
         }
     }
 
@@ -334,10 +339,44 @@ impl RepertoireTree {
     }
 
     /// Removes the node and everything below it. The root cannot be deleted.
+    ///
+    /// A position's lines are stored under one move order, and the others are leaves pointing
+    /// at it. Lines stored below `id` that a move order outside it points at are not this
+    /// branch's alone: they move to that move order first (as new nodes), and stay.
     pub fn delete(&mut self, id: NodeId) {
-        if id == Self::ROOT {
+        if id == Self::ROOT || self.get(id).is_none() {
             return;
         }
+        // Each round moves one position's lines out of the branch, so there are at most as
+        // many rounds as nodes.
+        for _ in 0..self.nodes.len() {
+            let Some((holder, heir)) = self.lines_needed_outside(id) else {
+                break;
+            };
+            let moves = self.pgn_moves(holder);
+            for child in self.get(holder).map_or(Vec::new(), |n| n.children.clone()) {
+                self.remove(child);
+            }
+            self.merge_moves(&moves, heir);
+        }
+        self.remove(id);
+    }
+
+    /// The first node in the branch at `id` whose lines a leaf outside the branch points at,
+    /// with that leaf (the lowest id).
+    fn lines_needed_outside(&self, id: NodeId) -> Option<(NodeId, NodeId)> {
+        let branch: std::collections::HashSet<NodeId> = self.subtree(id).into_iter().collect();
+        self.subtree(id).into_iter().find_map(|n| {
+            let node = self.get(n).filter(|node| !node.children.is_empty())?;
+            let heir = self.nodes_at(&node.epd).iter().copied().find(|other| {
+                !branch.contains(other) && self.transposition_target(*other) == Some(n)
+            })?;
+            Some((n, heir))
+        })
+    }
+
+    /// Removes the node and everything below it.
+    fn remove(&mut self, id: NodeId) {
         let Some(parent) = self.get(id).and_then(|n| n.parent) else {
             return;
         };
@@ -354,6 +393,11 @@ impl RepertoireTree {
         }
         if let Some(p) = self.get_mut(parent) {
             p.children.retain(|&c| c != id);
+        }
+        if !self.unplayed.is_empty() {
+            let nodes = &self.nodes;
+            self.unplayed
+                .retain(|(at, _)| nodes.get(*at as usize).is_some_and(Option::is_some));
         }
     }
 
@@ -432,12 +476,22 @@ impl RepertoireTree {
 
     fn append_game(&mut self, game: PgnGame) {
         let root_epd = self.root().epd.clone();
-        if let Some(fen) = game.start_fen()
-            && let Some(position) = ChessPosition::from_fen(fen)
-            && position.epd() != root_epd
-        {
-            self.other_games.push(game);
-            return;
+        if let Some(fen) = game.start_fen() {
+            match ChessPosition::from_fen(fen) {
+                Some(position) if position.epd() == root_epd => {}
+                Some(_) => {
+                    self.other_games.push(game);
+                    return;
+                }
+                // Not a game from the standard position either: its moves would be played
+                // from the wrong one. Kept as it is.
+                None => {
+                    self.load_warnings
+                        .push(format!("Unreadable start position (FEN) {fen}"));
+                    self.other_games.push(game);
+                    return;
+                }
+            }
         }
         if self.header.is_none() {
             self.games_before = self.other_games.len();
@@ -469,8 +523,13 @@ impl RepertoireTree {
                 } else {
                     line.join(" ")
                 };
-                self.load_warnings
-                    .push(format!("Illegal move {} after {after}", pgn_move.san));
+                // Kept with everything after it, and written back after `parent`.
+                let kept = (parent, pgn_move.clone());
+                if !self.unplayed.contains(&kept) {
+                    self.load_warnings
+                        .push(format!("Illegal move {} after {after}", pgn_move.san));
+                    self.unplayed.push(kept);
+                }
                 continue;
             };
             let node = self.get_mut(target).expect("target exists");
@@ -580,6 +639,10 @@ impl RepertoireTree {
             // Lowest first, as when ids only grew.
             at.sort_unstable();
         }
+        self.unplayed = std::mem::take(&mut self.unplayed)
+            .into_iter()
+            .filter_map(|(at, pgn_move)| Some((renamed(at)?, pgn_move)))
+            .collect();
         self.nodes = nodes;
         self.jumps = jumps;
         self.repeats = repeats;
@@ -608,20 +671,26 @@ impl RepertoireTree {
         pgn::write_games(&self.pgn_games())
     }
 
-    /// Moves below `id` as PGN.
+    /// Moves below `id` as PGN, with those that could not be played (`unplayed`) after the
+    /// moves they followed in the file.
     pub fn pgn_moves(&self, id: NodeId) -> Vec<PgnMove> {
-        // Each frame: the move being built and its children still to visit. A work stack
-        // rather than recursion, because a line nests one level per ply.
-        let mut stack = vec![(PgnMove::default(), self.written_children(id))];
+        // Each frame: the node, the move being built and its children still to visit. A work
+        // stack rather than recursion, because a line nests one level per ply.
+        let mut stack = vec![(id, PgnMove::default(), self.written_children(id))];
         loop {
-            let (_, rest) = stack.last_mut().expect("non-empty until `id` is done");
+            let (_, _, rest) = stack.last_mut().expect("non-empty until `id` is done");
             if let Some((child_id, pgn_move)) = rest.next() {
-                stack.push((pgn_move, self.written_children(child_id)));
+                stack.push((child_id, pgn_move, self.written_children(child_id)));
                 continue;
             }
-            let (mut done, _) = stack.pop().expect("non-empty");
+            let (node, mut done, _) = stack.pop().expect("non-empty");
+            for (at, pgn_move) in &self.unplayed {
+                if *at == node {
+                    done.children.push(pgn_move.clone());
+                }
+            }
             match stack.last_mut() {
-                Some((parent, _)) => parent.children.push(done),
+                Some((_, parent, _)) => parent.children.push(done),
                 None => return std::mem::take(&mut done.children),
             }
         }
