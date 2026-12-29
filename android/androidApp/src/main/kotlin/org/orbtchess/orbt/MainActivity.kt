@@ -41,6 +41,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        lifecycleScope.launch { model.flush() }
+        // In the app's scope, not the activity's: a destroy right after the stop (a rotation, an
+        // unfold, back at the root) cancels this activity's coroutines, and the flush has by
+        // then cancelled the delayed saves it replaces.
+        model.flushInBackground()
     }
 }

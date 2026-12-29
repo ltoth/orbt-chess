@@ -390,7 +390,14 @@ final class RepertoireLibrary {
     }
 
     /// A PGN picked from Files, read in its security scope: its bytes and a name for it.
-    nonisolated static func readImport(_ url: URL) throws -> (data: Data, name: String) {
+    /// Off the main actor: the read is coordinated, and for a file in the app's own folder an
+    /// open repertoire's presenter answers it on the main actor (it saves first), which a read
+    /// blocking the main thread would wait for forever.
+    nonisolated static func readImport(_ url: URL) async throws -> (data: Data, name: String) {
+        try await Task.detached(priority: .userInitiated) { try readImportNow(url) }.value
+    }
+
+    nonisolated private static func readImportNow(_ url: URL) throws -> (data: Data, name: String) {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         let data = try FileAccess.read(url)

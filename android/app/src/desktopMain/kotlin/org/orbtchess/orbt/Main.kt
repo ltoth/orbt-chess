@@ -18,14 +18,19 @@ import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.WindowState
 import androidx.compose.ui.window.application
 import org.orbtchess.orbt.platform.Settings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.compose.resources.decodeToImageBitmap
 import org.orbtchess.orbt.platform.desktopPlatform
 import org.orbtchess.orbt.storage.FolderWatcher
 import java.awt.Taskbar
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
+import java.util.concurrent.atomic.AtomicBoolean
 
 fun main() {
     // The macOS menu bar and Dock say the app's name, not "java" (`:app:run`; the packaged app's
@@ -38,6 +43,10 @@ fun main() {
     }
     val model = AppModel(desktopPlatform())
     val watcher = FolderWatcher(model.documents)
+    // Quitting any other way than the window's close button (logging off, shutting down, a
+    // SIGTERM, Cmd-Q through the system): the JVM runs this before it ends.
+    val flushed = AtomicBoolean(false)
+    Runtime.getRuntime().addShutdownHook(Thread { if (!flushed.get()) flushAtShutdown(model) })
     application {
         // Changes made to the folder outside the app, once the library is read.
         LaunchedEffect(Unit) {
@@ -61,6 +70,7 @@ fun main() {
                     windowState.save(model.platform.settings)
                     appScope.launch {
                         model.flush()
+                        flushed.set(true)
                         exitApplication()
                     }
                 }
@@ -85,6 +95,21 @@ fun main() {
         }
     }
 }
+
+/**
+ * Writes what is pending while the JVM shuts down. The saves belong to the main thread, which
+ * still runs then; the system gives a process only a few seconds, so this gives up after
+ * [SHUTDOWN_FLUSH_MS] rather than hold the shutdown.
+ */
+private fun flushAtShutdown(model: AppModel) {
+    runCatching {
+        runBlocking {
+            withTimeoutOrNull(SHUTDOWN_FLUSH_MS) { withContext(Dispatchers.Main) { model.documents.flushAll() } }
+        }
+    }
+}
+
+private const val SHUTDOWN_FLUSH_MS = 3_000L
 
 /**
  * The window as it was left (size, place, maximized); the first time, 1200 × 800 in the middle

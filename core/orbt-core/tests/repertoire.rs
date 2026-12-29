@@ -224,3 +224,93 @@ fn merging_does_not_depend_on_the_order_of_variations() {
     let leaf = tree.find_san("Nc3 Na6 Na4 Nb4 Nc3 Nc6").unwrap();
     assert_eq!(tree.transposition_target(leaf), tree.find_san("Nc3 Nc6"));
 }
+
+#[test]
+fn deleting_a_move_order_keeps_the_lines_another_one_points_at() {
+    // 1. e4 e5 2. Nf3 Nc6 holds the lines; 1. Nf3 Nc6 2. e4 e5 is a leaf pointing at it.
+    let text = "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 (3... Nf6 { Berlin }) *\n\n1. Nf3 Nc6 2. e4 e5 *";
+    let mut tree = RepertoireTree::from_pgn(text);
+    let holder = tree.find("e4 e5 Nf3 Nc6").unwrap();
+    let leaf = tree.find("Nf3 Nc6 e4 e5").unwrap();
+    assert_eq!(tree.transposition_target(leaf), Some(holder));
+
+    tree.delete(tree.find("e4").unwrap());
+    assert!(tree.find("e4").is_none());
+    // The other move order has the lines now, notes included.
+    assert!(tree.find("Nf3 Nc6 e4 e5 Bb5 a6").is_some());
+    let berlin = tree.find("Nf3 Nc6 e4 e5 Bb5 Nf6").unwrap();
+    assert_eq!(tree[berlin].note(), "Berlin");
+    assert_eq!(tree.count(), 8);
+    assert_eq!(tree.epd_index().values().flatten().count(), 8);
+    let reread = RepertoireTree::from_pgn(&tree.pgn_text());
+    assert_eq!(reread.count(), tree.count());
+}
+
+#[test]
+fn deleting_the_only_move_order_deletes_its_lines() {
+    let mut tree = RepertoireTree::from_pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5 *\n\n1. d4 d5 *");
+    tree.delete(tree.find("e4").unwrap());
+    assert_eq!(tree.count(), 3);
+    // A leaf inside the deleted branch keeps nothing alive either.
+    let mut tree = RepertoireTree::from_pgn(
+        "1. e4 e5 2. Nf3 Nc6 3. Bb5 (3. Nc3 Nf6 4. Bb5) 3... Nf6 4. Nc3 *",
+    );
+    tree.delete(tree.find("e4").unwrap());
+    assert_eq!(tree.count(), 1);
+}
+
+#[test]
+fn a_move_that_cannot_be_played_stays_in_the_file() {
+    for bad in ["e8Q", "N", "--", "Ke3"] {
+        let text = format!("1. e4 e5 2. {bad} Nc6 (2... Nf6 3. Nc3) *");
+        let mut tree = RepertoireTree::from_pgn(&text);
+        assert_eq!(tree.count(), 3, "{bad}");
+        assert_eq!(tree.load_warnings.len(), 1, "{bad}");
+        assert_eq!(tree.pgn_text().trim(), text, "{bad}");
+        // Also after an edit, next to the new move, and until the move before it is deleted.
+        tree.add_line(&["g1f3"], tree.find("e4 e5").unwrap());
+        let saved = tree.pgn_text();
+        assert!(
+            saved.contains(&format!("2. {bad} Nc6 (2... Nf6 3. Nc3)")),
+            "{saved}"
+        );
+        assert!(RepertoireTree::from_pgn(&saved).find("e4 e5 Nf3").is_some());
+        tree.delete(tree.find("e4 e5").unwrap());
+        assert_eq!(tree.pgn_text().trim(), "1. e4 *");
+    }
+}
+
+#[test]
+fn en_passant_annotations_are_skipped() {
+    let tree = RepertoireTree::from_pgn("1. e4 e6 2. e5 d5 3. exd6 e.p. cxd6 *");
+    assert!(tree.find("e4 e6 e5 d5 exd6 cxd6").is_some());
+    assert!(tree.load_warnings.is_empty());
+}
+
+#[test]
+fn a_game_with_an_unreadable_fen_is_kept_as_it_is() {
+    let text = "[Event \"Broken\"]\n[SetUp \"1\"]\n[FEN \"not a position\"]\n\n1. e4 e5 *\n\n\
+                [Event \"Mine\"]\n\n1. d4 d5 *";
+    let tree = RepertoireTree::from_pgn(text);
+    assert!(tree.find("e4").is_none());
+    assert!(tree.find("d4 d5").is_some());
+    assert_eq!(tree.load_warnings.len(), 1);
+    assert_eq!(tree.header.as_ref().unwrap().tags[0].value, "Mine");
+    let games = pgn::parse(&tree.pgn_text());
+    assert_eq!(games.len(), 2);
+    assert_eq!(games[0].start_fen(), Some("not a position"));
+    assert_eq!(games[0].moves[0].san, "e4");
+}
+
+#[test]
+fn a_variation_never_closed_ends_with_its_game() {
+    let text = "[Event \"A\"]\n\n1. e4 e5 (1... c5 2. Nf3 *\n\n[Event \"B\"]\n\n1. d4 d5 *\n\n\
+                [Event \"C\"]\n[SetUp \"1\"]\n[FEN \"8/8/8/8/8/5k2/8/5K1R w - - 0 1\"]\n\n1. Rh3+ *";
+    let games = pgn::parse(text);
+    assert_eq!(games.len(), 3);
+    let tree = RepertoireTree::from_pgn(text);
+    for line in ["e4 e5", "e4 c5 Nf3", "d4 d5"] {
+        assert!(tree.find(line).is_some(), "{line}");
+    }
+    assert_eq!(tree.other_games.len(), 1);
+}

@@ -74,6 +74,11 @@ object FileAccess {
      * truncated), then the journal is removed. A crash midway leaves a journal, which
      * [recoverJournal] writes again at the next launch. A reader (the provider's client) may
      * still see a half-written file for a moment; it uploads the whole one once it settles.
+     *
+     * An overwrite that fails (the file is locked, the disk is full) may have written half of
+     * it, so its journal stays for the next launch, but only until a later write of the same
+     * file succeeds: the journal is older than the file then, and replaying it would undo
+     * everything saved since.
      */
     private fun writeInPlace(data: ByteArray, file: File, journal: File) {
         journal.mkdirs()
@@ -87,9 +92,19 @@ object FileAccess {
             out.fd.sync()
         }
         Files.move(temp.toPath(), entry.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        overwrite(data, file)
+        val path = file.absolutePath
+        try {
+            overwrite(data, file)
+        } catch (e: IOException) {
+            synchronized(unfinished) { unfinished.getOrPut(path) { mutableListOf() } += entry }
+            throw e
+        }
         entry.delete()
+        synchronized(unfinished) { unfinished.remove(path) }?.forEach { it.delete() }
     }
+
+    /** The journals of overwrites that failed, by the file's path; see [writeInPlace]. */
+    private val unfinished = HashMap<String, MutableList<File>>()
 
     private fun overwrite(data: ByteArray, file: File) {
         RandomAccessFile(file, "rw").use { out ->

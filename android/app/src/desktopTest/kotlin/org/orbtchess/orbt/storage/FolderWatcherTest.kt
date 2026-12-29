@@ -13,15 +13,18 @@ import org.orbtchess.orbt.core.defaultStudyDefaults
 import org.orbtchess.orbt.core.newSidecar
 import org.orbtchess.orbt.core.nowTimestamp
 import java.io.File
+import java.io.IOException
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -146,6 +149,37 @@ class FolderWatcherTest {
         assertEquals(listOf(file), FileAccess.recoverJournal(journal))
         assertEquals(D4, file.readText())
         assertTrue(journal.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun aFailedSaveIsNotReplayedOverALaterOne() {
+        val file = File(folder, "Italian.pgn")
+        FileAccess.write(E4.toByteArray(), file)
+        // The file cannot be written (as when another program has it locked).
+        file.setWritable(false)
+        assertFailsWith<IOException> { FileAccess.write("older".toByteArray(), file) }
+        // Kept for the next launch: the overwrite may have stopped half-way.
+        assertEquals(1, journal.listFiles().orEmpty().size)
+        file.setWritable(true)
+        FileAccess.write(D4.toByteArray(), file)
+        assertTrue(journal.listFiles().orEmpty().isEmpty())
+        assertEquals(emptyList(), FileAccess.recoverJournal(journal))
+        assertEquals(D4, file.readText())
+    }
+
+    @Test
+    fun aDocumentOpenedDuringABorrowStaysOpen(): Unit = runBlocking {
+        val (docs, _) = watched()
+        val entry = docs.library.create("Italian", sidecar())
+        docs.borrow(entry) {}
+        assertTrue(docs.documents.isEmpty(), "closed again when nobody else opened it")
+        docs.borrow(entry) { borrowed -> assertSame(borrowed, docs.open(entry)) }
+        val doc = assertNotNull(docs.documents[entry.id])
+        doc.addMove("e2e4", ROOT_NODE)
+        docs.flushAll()
+        assertTrue("e4" in File(folder, "Italian.pgn").readText())
+        docs.closeAll()
+        docs.flushAll()
     }
 
     @Test

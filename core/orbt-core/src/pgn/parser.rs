@@ -122,8 +122,10 @@ impl Parser {
             }
             match self.current() {
                 '[' => {
-                    // Next game starts without a result token.
-                    if stack.is_empty() {
+                    // Next game starts without a result token; inside a variation only a
+                    // tag at the start of a line is one (a "(" never closed must not take
+                    // every later game into it).
+                    if stack.is_empty() || self.at_tag() {
                         break;
                     }
                     self.i += 1;
@@ -188,6 +190,9 @@ impl Parser {
                         }
                         continue;
                     }
+                    if token == "e.p." {
+                        continue; // "exd6 e.p.": an annotation of the move before it
+                    }
                     if let Some((san, nag)) = parse_move_token(&token) {
                         if san.is_empty() {
                             // A lone glyph; before any move there is nothing to attach it to.
@@ -237,6 +242,26 @@ impl Parser {
 
     fn at_line_start(&self) -> bool {
         self.i == 0 || matches!(self.chars[self.i - 1], '\n' | '\r')
+    }
+
+    /// Whether a tag pair starts here: `[Name "` at the start of a line.
+    fn at_tag(&self) -> bool {
+        if !self.at_line_start() || self.chars.get(self.i) != Some(&'[') {
+            return false;
+        }
+        let mut rest = self.chars[self.i + 1..].iter().peekable();
+        let mut name = 0;
+        while rest
+            .next_if(|c| c.is_alphanumeric() || **c == '_')
+            .is_some()
+        {
+            name += 1;
+        }
+        let mut spaces = 0;
+        while rest.next_if(|c| **c == ' ' || **c == '\t').is_some() {
+            spaces += 1;
+        }
+        name > 0 && spaces > 0 && rest.next() == Some(&'"')
     }
 
     fn skip_whitespace(&mut self) {
@@ -340,7 +365,9 @@ fn parse_move_token(token: &str) -> Option<(String, Option<i32>)> {
     let nag = nag::from_glyph(&t[glyph_start..]);
     let san = &t[..glyph_start];
     if san == "--" || san == "Z0" {
-        return None; // null moves are not supported
+        // A null move. It cannot be played, and neither can what follows it: kept as a move,
+        // so the rest of its line stays with it instead of being played for the wrong side.
+        return Some((san.to_owned(), nag));
     }
     if let Some(first) = san.chars().next()
         && !first.is_alphabetic()
@@ -363,6 +390,6 @@ mod tests {
         assert_eq!(parse_move_token("0-0-0"), Some(("O-O-O".into(), None)));
         assert_eq!(parse_move_token("12"), None);
         assert_eq!(parse_move_token("+-"), None);
-        assert_eq!(parse_move_token("--"), None);
+        assert_eq!(parse_move_token("--"), Some(("--".into(), None)));
     }
 }

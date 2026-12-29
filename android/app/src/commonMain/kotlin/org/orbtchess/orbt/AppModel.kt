@@ -67,4 +67,10 @@ class AppModel(val platform: PlatformServices, private val scope: CoroutineScope
         documents.flushAll()
         sync.background()
     }
+
+    /** [flush] for a caller whose own scope may end first (an activity being destroyed right
+     *  after it stops): runs in the app's scope, so the saves are never cancelled half-way. */
+    fun flushInBackground() {
+        scope.launch { flush() }
+    }
 }

@@ -63,6 +63,9 @@ final class AppModel {
     func moveRepertoires(toICloud: Bool) async {
         guard toICloud != library.usesICloud else { return }
         await flushAll()
+        // Their screens close (`LibraryView`), as for a repertoire deleted elsewhere: the
+        // documents save nothing once closed, and the files get new paths.
+        removedEntryIDs.formUnion(documents.keys)
         closeAll()
         for task in closing.values { await task.value }
         do {

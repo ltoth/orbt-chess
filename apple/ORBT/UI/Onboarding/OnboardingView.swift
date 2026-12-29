@@ -34,11 +34,13 @@ struct OnboardingView: View {
         // lays out again while it comes and goes. Nothing here takes text.
         .ignoresSafeArea(.keyboard)
         .fileImporter(isPresented: $showImport, allowedContentTypes: [.pgn, .plainText]) { result in
-            do {
-                let file = try RepertoireLibrary.readImport(result.get())
-                model.setup = SetupRequest(mode: .importing(data: file.data, name: file.name))
-            } catch {
-                errorMessage = error.localizedDescription
+            Task {
+                do {
+                    let file = try await RepertoireLibrary.readImport(result.get())
+                    model.setup = SetupRequest(mode: .importing(data: file.data, name: file.name))
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
             }
         }
         .alert("Something went wrong", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
