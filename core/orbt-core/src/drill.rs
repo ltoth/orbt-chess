@@ -441,8 +441,15 @@ impl Drill {
             return Changes::default();
         };
         let taken = (now_ms - self.turn_started_ms).max(0);
-        let (card, changes) =
-            doc.answer(epd, session.position(epd), rating, filtered, taken, timing);
+        let (card, changes) = doc.answer(
+            epd,
+            session.position(epd),
+            rating,
+            filtered,
+            taken,
+            timing,
+            now_ms,
+        );
         session.did_answer(epd, &card, timing);
         self.answered_on_line.insert(epd.clone());
         self.answered_count += 1;

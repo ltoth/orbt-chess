@@ -67,12 +67,19 @@ pub struct Repertoire {
     sidecar: Sidecar,
     coverage: CoverageEngine,
     undo: Vec<Arc<RepertoireTree>>,
+    /// The tree a version from another device last replaced: where a node that version
+    /// removed was (`tree_before_remote`).
+    before_remote: Option<Arc<RepertoireTree>>,
     defaults: StudyDefaults,
     revision: u64,
     tree_version: u64,
     changes: Changes,
     /// Answers not yet appended to the review log.
     pending_revlog: Vec<RevlogEntry>,
+    /// How many of them `revlog_to_append` handed out last: what `revlog_appended` removes.
+    revlog_handed: usize,
+    /// The newest review log id given out here, so two answers never share one.
+    last_revlog_id: i64,
     last_written_pgn: String,
     last_written_sidecar: Vec<u8>,
     /// A local change since the last sidecar write may have changed the summary. Without one,
@@ -80,6 +87,10 @@ pub struct Repertoire {
     summary_dirty: bool,
     /// Local edits not written to the PGN yet.
     pgn_dirty: bool,
+    /// Counts the changes that made the PGN dirty, and its value when `pgn_to_save` handed the
+    /// text out: an edit made while that text was being written keeps the PGN dirty.
+    pgn_edits: u64,
+    pgn_edits_saving: u64,
     /// Screens of this repertoire showing (overview, builder, study): the coverage check runs
     /// while any is.
     coverage_viewers: u32,
@@ -106,15 +117,20 @@ impl Repertoire {
             sidecar,
             coverage,
             undo: Vec::new(),
+            before_remote: None,
             defaults,
             revision: 0,
             tree_version: 0,
             changes: Changes::default(),
             pending_revlog: Vec::new(),
+            revlog_handed: 0,
+            last_revlog_id: 0,
             last_written_pgn: pgn_text.to_owned(),
             last_written_sidecar: sidecar_bytes.to_vec(),
             summary_dirty: false,
             pgn_dirty: false,
+            pgn_edits: 0,
+            pgn_edits_saving: 0,
             coverage_viewers: 0,
             trainer_cache: None,
             suspended_cache: None,
@@ -135,6 +151,12 @@ impl Repertoire {
 
     pub fn tree(&self) -> &Arc<RepertoireTree> {
         &self.tree
+    }
+
+    /// The tree before the last version from another device replaced it. A node missing from
+    /// `tree` was removed by that version when it is in this one (ids are kept across it).
+    pub fn tree_before_remote(&self) -> Option<&Arc<RepertoireTree>> {
+        self.before_remote.as_ref()
     }
 
     pub fn sidecar(&self) -> &Sidecar {
@@ -624,6 +646,10 @@ impl Repertoire {
 
     /// Answers a card and logs it. Answers outside today's queue (a practice session or a review
     /// ahead) don't count toward the daily limits, as in an Anki filtered deck.
+    ///
+    /// The review log entry's id is the time of the answer in milliseconds (`now_ms`, unix),
+    /// made unique as Anki's `add_revlog_entry` does (the next free millisecond): the log is
+    /// united by id, so two answers sharing one would count as one.
     #[allow(clippy::too_many_arguments)]
     pub fn answer(
         &mut self,
@@ -633,8 +659,21 @@ impl Repertoire {
         filtered: bool,
         taken_millis: i64,
         timing: &SchedTiming,
+        now_ms: i64,
     ) -> (Card, Changes) {
         let scheduler = Scheduler::new(self.deck_config());
+        // The part of a second, when both clocks tell the same second.
+        let millis = if now_ms.div_euclid(1000) == timing.now {
+            now_ms.rem_euclid(1000)
+        } else {
+            0
+        };
+        let id = timing
+            .now
+            .saturating_mul(1000)
+            .saturating_add(millis)
+            .max(self.last_revlog_id.saturating_add(1));
+        self.last_revlog_id = id;
         let result = scheduler.answer(
             self.sidecar.study_cards.get(epd),
             epd,
@@ -643,7 +682,7 @@ impl Repertoire {
             timing,
             filtered,
             taken_millis,
-            None,
+            Some(id),
         );
         self.sidecar
             .study_cards
@@ -704,13 +743,18 @@ impl Repertoire {
             self.pgn_dirty = false;
             return None;
         }
+        self.pgn_edits_saving = self.pgn_edits;
         Some(text)
     }
 
-    /// The PGN was written.
+    /// The PGN from `pgn_to_save` was written. An edit made meanwhile (the write runs off the
+    /// thread that edits) keeps the PGN dirty, so a remote version arriving before its own save
+    /// is merged with it, not taken in its place.
     pub fn pgn_saved(&mut self, text: String) {
         self.last_written_pgn = text;
-        self.pgn_dirty = false;
+        if self.pgn_edits == self.pgn_edits_saving {
+            self.pgn_dirty = false;
+        }
     }
 
     /// The sidecar to write (with a fresh summary for the library), or None when unchanged.
@@ -751,13 +795,17 @@ impl Repertoire {
     }
 
     /// Review log lines to append, or None when there are none.
-    pub fn revlog_to_append(&self) -> Option<Vec<u8>> {
+    pub fn revlog_to_append(&mut self) -> Option<Vec<u8>> {
+        self.revlog_handed = self.pending_revlog.len();
         (!self.pending_revlog.is_empty()).then(|| revlog::encode(&self.pending_revlog))
     }
 
-    /// The lines from `revlog_to_append` were appended.
+    /// The lines from the last `revlog_to_append` were appended. Answers given since (the
+    /// append runs off the thread that answers) stay for the next one.
     pub fn revlog_appended(&mut self) {
-        self.pending_revlog.clear();
+        let written = self.revlog_handed.min(self.pending_revlog.len());
+        self.pending_revlog.drain(..written);
+        self.revlog_handed = 0;
     }
 
     /// The whole review log: the file's entries plus answers not written yet.
@@ -777,7 +825,10 @@ impl Repertoire {
             // Local edits not written yet: keep both sides.
             Arc::make_mut(&mut self.tree).merge_tree(&remote);
         } else {
-            self.tree = Arc::new(remote);
+            // The same moves keep their ids: the builder and the views hold some.
+            let before = Arc::clone(&self.tree);
+            self.tree = Arc::new(remote.keeping_ids_of(&before));
+            self.before_remote = Some(before);
             self.last_written_pgn = text.to_owned();
         }
         self.after_remote_tree(stats, text);
@@ -788,6 +839,7 @@ impl Repertoire {
     pub fn merge_conflict_version(&mut self, text: &str, stats: &dyn StatsSource) -> Changes {
         Arc::make_mut(&mut self.tree).merge_tree(&RepertoireTree::from_pgn(text));
         self.pgn_dirty = true;
+        self.pgn_edits += 1;
         self.after_remote_tree(stats, "");
         doc_changes(self)
     }
@@ -841,6 +893,7 @@ impl Repertoire {
 
     fn request_pgn_save(&mut self) {
         self.pgn_dirty = true;
+        self.pgn_edits += 1;
         self.changes.save_pgn_after_ms = Some(save_delay::PGN_MS);
     }
 

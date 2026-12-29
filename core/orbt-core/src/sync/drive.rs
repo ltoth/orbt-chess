@@ -309,7 +309,9 @@ impl Provider for Drive {
             "name = '{}' and mimeType = '{FOLDER_TYPE}' and 'root' in parents and trashed = false",
             quoted(FOLDER_NAME)
         );
-        Some(get(token, files_url(&q, "files(id)", None)))
+        // The oldest first: when two devices each made one, all of them settle on the same.
+        let url = files_url(&q, "files(id)", None) + "&orderBy=createdTime";
+        Some(get(token, url))
     }
 
     fn read_find_folder(&self, r: &HttpResponse) -> Answer<Option<String>> {
@@ -388,10 +390,11 @@ impl Provider for Drive {
                     ),
                 )
                 .bearer(token);
-                // Drive v3 answers without an ETag, so most replacements are not conditional:
-                // the engine replaces a file only while the latest listing shows the version it
-                // last synced (`md5Checksum`), which leaves the moments between that listing and
-                // this upload. Waiting for an ETag instead downloaded the file forever.
+                // Drive v3 answers without an ETag, so most replacements are not conditional
+                // (`conditional_writes`): the engine lists the folder right before one and
+                // replaces a file only while that listing shows the version it last synced
+                // (`md5Checksum`), which leaves the moments between that listing and this
+                // upload. Waiting for an ETag instead downloaded the file forever.
                 // Differences: Google documents `If-Match` for Drive v2 only; check the 412 on the
                 // live API before shipping.
                 let request = match r.etag {
@@ -448,6 +451,10 @@ impl Provider for Drive {
 
     fn read_delete(&self, r: &HttpResponse) -> Answer<()> {
         read(r, |_| Some(()))
+    }
+
+    fn conditional_writes(&self) -> bool {
+        false
     }
 
     fn watch(&self, _cursor: &str) -> Option<HttpRequest> {

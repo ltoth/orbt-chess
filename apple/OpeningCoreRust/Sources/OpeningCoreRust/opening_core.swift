@@ -5807,6 +5807,12 @@ public protocol RepertoireSyncProtocol: AnyObject, Sendable {
      */
     func unsyncedFiles()  -> [String]
     
+    /**
+     * A file of `SyncOutcome::writes` could not be written; `on_disk` is what the file holds
+     * (None: there is none). Call before saving the state.
+     */
+    func writeFailed(name: String, onDisk: Data?) 
+    
 }
 /**
  * The repertoire folder synced with Dropbox or Google Drive: the platform sends the requests
@@ -6083,6 +6089,20 @@ open func unsyncedFiles() -> [String]  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * A file of `SyncOutcome::writes` could not be written; `on_disk` is what the file holds
+     * (None: there is none). Call before saving the state.
+     */
+open func writeFailed(name: String, onDisk: Data?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_opening_core_fn_method_repertoiresync_write_failed(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(name),
+        FfiConverterOptionData.lower(onDisk),uniffiCallStatus
+    )
+}
 }
     
 
@@ -18664,6 +18684,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_opening_core_checksum_method_repertoiresync_unsynced_files() != 44751) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_opening_core_checksum_method_repertoiresync_write_failed() != 50218) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_opening_core_checksum_method_synclistener_wake() != 37328) {

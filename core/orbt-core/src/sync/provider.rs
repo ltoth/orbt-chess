@@ -125,6 +125,18 @@ pub trait Provider: Send + std::fmt::Debug {
     fn delete(&self, token: &str, file: Replacing<'_>) -> HttpRequest;
     fn read_delete(&self, r: &HttpResponse) -> Answer<()>;
 
+    /// Whether a replacement or a deletion is refused when the file changed since the version
+    /// it names (`Replacing`). Where it is not (Drive), the engine lists the folder again right
+    /// before one, so it acts on the versions of that moment, not of the last sync.
+    fn conditional_writes(&self) -> bool {
+        true
+    }
+
+    /// Whether names differing only in case are one file (Dropbox).
+    fn folds_case(&self) -> bool {
+        false
+    }
+
     /// Waits for changes after `cursor` (a long poll), or None when the provider has none.
     fn watch(&self, cursor: &str) -> Option<HttpRequest>;
     fn read_watch(&self, r: &HttpResponse) -> Answer<Watched>;

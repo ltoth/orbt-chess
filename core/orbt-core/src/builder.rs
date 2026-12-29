@@ -98,6 +98,38 @@ impl Builder {
         }
     }
 
+    /// Call before using the builder: when a version from another device removed the node the
+    /// board is at, goes back along the same moves as far as they are still saved; the moves
+    /// it removed lead the draft, so the board stays where it was.
+    pub fn settle(&mut self, doc: &Repertoire) {
+        let tree = doc.tree();
+        if tree.get(self.current).is_some() {
+            return;
+        }
+        let removed = doc
+            .tree_before_remote()
+            .filter(|before| before.get(self.current).is_some())
+            .map(|before| before.moves(self.current));
+        let Some(moves) = removed else {
+            self.current = RepertoireTree::ROOT;
+            self.draft.clear();
+            return;
+        };
+        let mut node = RepertoireTree::ROOT;
+        let mut kept = 0;
+        for mv in &moves {
+            match tree.child_by_uci(node, &mv.uci) {
+                Some(child) => node = child,
+                None => break,
+            }
+            kept += 1;
+        }
+        let mut draft: Vec<PlayedMove> = moves.into_iter().skip(kept).collect();
+        draft.append(&mut self.draft);
+        self.current = node;
+        self.draft = draft;
+    }
+
     pub fn draft(&self) -> &[PlayedMove] {
         &self.draft
     }
@@ -653,6 +685,34 @@ mod tests {
         assert!(!b.has_draft());
         assert_eq!(b.current, RepertoireTree::ROOT);
         assert!(!b.can_go_to_biggest_gap(&d));
+    }
+
+    #[test]
+    fn a_remote_version_leaves_the_board_where_it_was() {
+        let mut d = doc("1. e4 e5 2. Nf3 Nc6 3. Bb5 *", Side::White);
+        let mut b = Builder::new(&d, None);
+        for uci in ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6"] {
+            b.play_uci(&mut d, uci, &none());
+        }
+        assert_eq!(d.line_text(b.current), "1. e4 e5 2. Nf3 Nc6 3. Bb5");
+        assert_eq!(b.draft().len(), 1);
+        let board = b.position(&d).fen();
+
+        // Another device adds a line before this one: the board's node is the same move.
+        d.remote_pgn("1. d4 (1. e4 e5 2. Nf3 Nc6 3. Bb5) 1... d5 *\n", &none());
+        b.settle(&d);
+        assert_eq!(d.line_text(b.current), "1. e4 e5 2. Nf3 Nc6 3. Bb5");
+        assert_eq!(b.position(&d).fen(), board);
+
+        // It deletes 2... Nc6: the moves it removed lead the draft.
+        d.remote_pgn("1. d4 (1. e4 e5 2. Nf3) 1... d5 *\n", &none());
+        b.settle(&d);
+        assert_eq!(d.line_text(b.current), "1. e4 e5 2. Nf3");
+        let draft: Vec<&str> = b.draft().iter().map(|m| m.san.as_str()).collect();
+        assert_eq!(draft, ["Nc6", "Bb5", "a6"]);
+        assert_eq!(b.position(&d).fen(), board);
+        b.save_draft(&mut d, &none());
+        assert_eq!(d.line_text(b.current), "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6");
     }
 
     #[test]

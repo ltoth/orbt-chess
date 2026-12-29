@@ -518,6 +518,74 @@ impl RepertoireTree {
         self.merge_moves(&other.pgn_moves(Self::ROOT), Self::ROOT)
     }
 
+    /// This tree with `old`'s node ids for the moves both have, so ids held elsewhere (the
+    /// builder's position, a sheet about a move) still name the same moves after a version
+    /// from another device replaced the tree. Moves `old` lacks get ids above all of its own;
+    /// those only `old` has leave holes, as deleted ones do. A tree from another start
+    /// position is returned as it is.
+    pub fn keeping_ids_of(mut self, old: &RepertoireTree) -> RepertoireTree {
+        if self.root().epd != old.root().epd {
+            return self;
+        }
+        // By id here: the id to have.
+        let mut ids: Vec<Option<NodeId>> = vec![None; self.nodes.len()];
+        let mut taken: std::collections::HashSet<NodeId> = [Self::ROOT].into();
+        let mut next = old.nodes.len().max(1) as NodeId;
+        if let Some(root) = ids.first_mut() {
+            *root = Some(Self::ROOT);
+        }
+        // Parents get their id before their children, so ids still grow down every line.
+        let mut stack = vec![(Self::ROOT, Some(Self::ROOT))];
+        while let Some((id, in_old)) = stack.pop() {
+            let Some(node) = self.get(id) else { continue };
+            for &child in &node.children {
+                let uci = self.get(child).and_then(|c| c.mv.as_ref()).map(|m| &m.uci);
+                let old_child = in_old
+                    .zip(uci)
+                    .and_then(|(o, uci)| old.child_by_uci(o, uci))
+                    .filter(|&c| taken.insert(c));
+                let new_id = old_child.unwrap_or_else(|| {
+                    next += 1;
+                    next - 1
+                });
+                if let Some(slot) = ids.get_mut(child as usize) {
+                    *slot = Some(new_id);
+                }
+                stack.push((child, old_child));
+            }
+        }
+        let renamed = |id: NodeId| ids.get(id as usize).copied().flatten();
+        let len = next as usize;
+        let mut nodes: Vec<Option<RepertoireNode>> = (0..len).map(|_| None).collect();
+        let mut jumps = vec![Self::ROOT; len];
+        let mut repeats = vec![0; len];
+        for (i, slot) in self.nodes.iter_mut().enumerate() {
+            let (Some(mut node), Some(id)) = (slot.take(), renamed(i as NodeId)) else {
+                continue;
+            };
+            node.id = id;
+            node.parent = node.parent.and_then(renamed);
+            node.children = node.children.iter().copied().filter_map(renamed).collect();
+            let at = id as usize;
+            jumps[at] = self
+                .jumps
+                .get(i)
+                .and_then(|&j| renamed(j))
+                .unwrap_or(Self::ROOT);
+            repeats[at] = self.repeats.get(i).copied().unwrap_or(0);
+            nodes[at] = Some(node);
+        }
+        for at in self.epd_index.values_mut() {
+            *at = at.iter().copied().filter_map(renamed).collect();
+            // Lowest first, as when ids only grew.
+            at.sort_unstable();
+        }
+        self.nodes = nodes;
+        self.jumps = jumps;
+        self.repeats = repeats;
+        self
+    }
+
     /// Writes the repertoire back as PGN games: its game, and those from other positions.
     pub fn pgn_games(&self) -> Vec<PgnGame> {
         let header = match &self.header {
