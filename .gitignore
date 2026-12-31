@@ -22,5 +22,9 @@ xcuserdata/
 # The sync connectors' OAuth client ids (apple/Config/ORBT.xcconfig)
 /apple/Config/Secrets.xcconfig
 
+# Signing keys (Android's upload key), wherever they are put.
+*.jks
+*.keystore
+
 # Personal Claude Code instructions, never committed.
 CLAUDE.local.md

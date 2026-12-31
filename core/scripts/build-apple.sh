@@ -17,7 +17,8 @@ lib_name="libopening_core.a"
 ffi_module="opening_coreFFI"
 
 profile="release"
-cargo_flags=(--release)
+# A release is built from the crates in Cargo.lock only.
+cargo_flags=(--release --locked)
 if [[ "${1:-}" == "--debug" ]]; then
   profile="debug"
   cargo_flags=()

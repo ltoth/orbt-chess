@@ -11,18 +11,31 @@
 #   apple/ORBT/UI/ changed -> no colors by name outside Palette.swift
 #   android/app/src/*/ui/ changed -> no colors by name outside ui/theme
 #   any PGN outside the test data and the store samples -> blocked (personal repertoires)
-# Markdown files alone run no check. Other commands pass through untouched.
+# Markdown files alone run no check. Other commands pass through untouched. Needs jq: without
+# it every commit is blocked.
 set -uo pipefail
 
 input=$(cat)
+if ! command -v jq >/dev/null; then
+  # Without jq the command cannot be read: a commit is blocked, never let through unchecked.
+  [[ "$input" == *git*commit* ]] || exit 0
+  echo "Commit blocked: the commit hook needs jq (brew install jq)." >&2
+  exit 2
+fi
 command=$(jq -r '.tool_input.command // ""' <<<"$input")
-[[ "$command" =~ 'git( -C [^ ]+)? commit' ]] || exit 0
+# `git commit` with any of git's own options before it (`git -C <dir> commit`,
+# `git -c name=value commit`, `git --no-pager commit`); an option's value may be quoted.
+word="(\"[^\"]*\"|'[^']*'|[^ ]+)"
+git_commit="git( +(-[Cc] +$word|--(git-dir|work-tree|namespace|config-env) +$word|-[^ ]+))* +commit"
+[[ "$command" =~ $git_commit ]] || exit 0
+git_options=$MATCH
 
 cwd=$(jq -r '.cwd // ""' <<<"$input")
 [[ -n "$cwd" ]] && cd "$cwd"
 # `git -C <dir> commit` commits in <dir>.
-if [[ "$command" =~ 'git -C ([^ ]+) commit' ]]; then
-  cd "${~match[1]}" 2>/dev/null || true
+if [[ "$git_options" =~ " -C +$word" ]]; then
+  dir=${${match[1]#[\"\']}%[\"\']}
+  cd "${~dir}" 2>/dev/null || true
 fi
 repo=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 cd "$repo"
@@ -30,9 +43,11 @@ cd "$repo"
 
 # What the commit may contain: staged files, plus unstaged and untracked ones when the same
 # command stages them (`git add … && git commit`, `git commit -a`).
-changed=$(git diff --cached --name-only)
+# Names as they are, not quoted and escaped as git prints the ones outside ASCII.
+names=(git -c core.quotePath=false)
+changed=$($names diff --cached --name-only)
 if [[ "$command" == *"git add"* || "$command" =~ 'commit +-[a-zA-Z]*a' ]]; then
-  changed+=$'\n'$(git diff --name-only; git ls-files --others --exclude-standard)
+  changed+=$'\n'$($names diff --name-only; $names ls-files --others --exclude-standard)
 fi
 # Markdown (README, AGENTS.md, skills) changes no build: only the other files pick the checks.
 code_changed=$(grep -vE '\.md$' <<<"$changed")
