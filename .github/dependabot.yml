@@ -1,6 +1,7 @@
 # The release workflow pins each action to a commit (.github/workflows/release.yml). Dependabot
 # opens a pull request when an action has a newer release, moving the commit and the version in
-# its comment together; nothing else is updated by it.
+# its comment together; nothing else is updated by it. The workflow does not run on pull requests,
+# so run it by hand on Dependabot's branch (Actions › Release › Run workflow) before merging.
 version: 2
 updates:
   - package-ecosystem: github-actions

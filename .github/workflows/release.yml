@@ -1,7 +1,9 @@
 # The Windows and Linux app, built on GitHub's machines: Compose packages only for the OS it runs
 # on, and the core's library is built per OS. A version tag (v1.0.0; v1.0.1-beta.1 is a
-# pre-release) builds the packages (.deb, MSI, and the MSIX for the Microsoft Store) into a draft release with their SHA-256 sums; a pull request
-# or a manual run builds and tests them without a release (the packages are the run's artifacts).
+# pre-release) builds the packages (.deb, MSI, and the MSIX for the Microsoft Store) into a draft release with their SHA-256 sums; a manual
+# run builds and tests them without a release (the packages are the run's artifacts).
+# It does not run on pull requests: GitHub's macOS runners were too often unavailable (the job
+# was cancelled after 15 minutes in the queue), and the commit hook runs the same checks.
 # The sync keys come from repository secrets (ORBT_DROPBOX_APP_KEY, ORBT_DRIVE_DESKTOP_CLIENT_ID,
 # ORBT_DRIVE_DESKTOP_CLIENT_SECRET); without them the app offers no Dropbox or Google Drive.
 # Every action is pinned to a commit (the comment names its version), since a tag can be moved
@@ -11,8 +13,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  pull_request:
-    paths: ["core/**", "android/**", ".github/workflows/release.yml"]
   workflow_dispatch:
 
 permissions:
@@ -40,8 +40,8 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME is not version $version (Version.xcconfig)"
             exit 1
           fi
-      # A release without them would ship without Dropbox or Google Drive; pull requests may
-      # build without (secrets are not given to forks).
+      # A release without them would ship without Dropbox or Google Drive; a manual run may
+      # build without.
       - name: The release has its sync keys
         if: startsWith(github.ref, 'refs/tags/v')
         env:
